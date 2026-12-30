@@ -595,7 +595,7 @@ impl ProcessManager {
     }
 
     /// Poll all running processes and update their status.
-    /// Returns list of apps that have exited since last poll.
+    /// Returns apps whose last tracked instance exited since the previous poll.
     pub fn poll(&mut self) -> Vec<String> {
         let mut exited = Vec::new();
 
@@ -626,13 +626,24 @@ impl ProcessManager {
             }
         }
 
-        // Clean up exited processes
-        for binary in &exited {
-            self.children.remove(binary);
-            self.update_running_status(binary, false);
+        // Instances use numbered keys. The desktop tracks one icon per app.
+        let mut closed = Vec::new();
+        for key in exited {
+            self.children.remove(&key);
+            let binary = match key.rsplit_once('_') {
+                Some((name, _)) if Self::allows_multi_instance(name) => {
+                    let prefix = format!("{name}_");
+                    if self.children.keys().any(|other| other.starts_with(&prefix)) {
+                        continue;
+                    }
+                    name.to_owned()
+                }
+                _ => key,
+            };
+            self.update_running_status(&binary, false);
+            closed.push(binary);
         }
-
-        exited
+        closed
     }
 
     /// Shut down all running applications gracefully

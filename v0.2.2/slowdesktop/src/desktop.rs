@@ -864,7 +864,14 @@ impl DesktopApp {
         let _ = std::fs::create_dir_all(path);
         let path_str = path.to_string_lossy().to_string();
         match self.process_manager.launch_with_args("slowfiles", &[&path_str]) {
-            Ok(true) => self.set_status(format!("opening {}...", self.desktop_folders[index].name)),
+            Ok(true) => {
+                if let Some(rect) = self.folder_icon_rects.get(index).copied() {
+                    self.last_folder_launch_rect = Some(rect);
+                    let target = self.get_window_rect();
+                    self.animations.start_open_to(rect, target, "slowfiles".into());
+                }
+                self.set_status(format!("opening {}...", self.desktop_folders[index].name));
+            }
             Ok(false) => self.set_status("files is already running".to_string()),
             Err(e) => self.set_status(format!("error: {}", e)),
         }
