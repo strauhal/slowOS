@@ -21,6 +21,10 @@ fn fun_icons_dir() -> PathBuf {
             return icons_path;
         }
     }
+    let installed = PathBuf::from("/usr/share/slowos/icons/fun_icons");
+    if installed.is_dir() {
+        return installed;
+    }
     // Fallback - relative to current dir
     PathBuf::from("icons/fun_icons")
 }
