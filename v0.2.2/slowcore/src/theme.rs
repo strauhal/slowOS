@@ -215,12 +215,21 @@ pub fn consume_text_entry_keys(ctx: &egui::Context, tab_spaces: usize) {
 /// 2. Re-request focus on the currently focused widget, so any Tab-caused
 ///    focus change is reverted next frame
 pub fn consume_special_keys_with_tab(ctx: &egui::Context, strip_tab: bool, tab_spaces: usize) {
-    // Detect Tab press before stripping events.
+    // Detect Tab press before stripping events
     let tab_pressed = ctx.input(|i| {
-        i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Tab, pressed: true, .. }))
+        i.events.iter().any(|e| matches!(e,
+            egui::Event::Key { key: egui::Key::Tab, pressed: true, .. }
+        ))
     });
 
-    // Save current focus so we can restore it after Tab cycling.
+    // Detect Enter/Return press — close any open popup/menu
+    let enter_pressed = ctx.input(|i| {
+        i.events.iter().any(|e| matches!(e,
+            egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }
+        ))
+    });
+
+    // Save current focus so we can restore it after Tab cycling
     let focused_before = ctx.memory(|mem| mem.focused());
 
     ctx.input_mut(|i| {
@@ -228,9 +237,9 @@ pub fn consume_special_keys_with_tab(ctx: &egui::Context, strip_tab: bool, tab_s
         let mut new_events = Vec::new();
         for event in i.events.iter() {
             match event {
-                // Optionally strip Tab key events to prevent focus navigation.
+                // Strip Tab Key events entirely (only when strip_tab is set)
                 egui::Event::Key { key: egui::Key::Tab, .. } if strip_tab => {}
-                // Replace tab characters with spaces in text input, or strip
+                // Replace tab characters with spaces in text input (only when tab_spaces > 0)
                 egui::Event::Text(text) if text.contains('\t') && tab_spaces > 0 => {
                     new_events.push(egui::Event::Text(text.replace('\t', &spaces)));
                 }
@@ -251,6 +260,14 @@ pub fn consume_special_keys_with_tab(ctx: &egui::Context, strip_tab: bool, tab_s
             if let Some(id) = ctx.memory(|mem| mem.focused()) {
                 ctx.memory_mut(|mem| mem.surrender_focus(id));
             }
+        }
+    }
+
+    // Enter/Return closes any open popup menu
+    if enter_pressed {
+        let any_open = ctx.memory(|mem| mem.any_popup_open());
+        if any_open {
+            ctx.memory_mut(|mem| mem.close_popup());
         }
     }
 }

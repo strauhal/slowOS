@@ -920,7 +920,7 @@ impl SlowReaderApp {
         self.search_results.clear();
         self.search_result_idx = 0;
 
-        if query.is_empty() {
+        if query.trim().is_empty() {
             return;
         }
 
@@ -939,22 +939,25 @@ impl SlowReaderApp {
                         _ => continue,
                     };
 
-                    if text.to_lowercase().contains(&query_lower) {
-                        // Extract a snippet around the match
-                        let text_lower = text.to_lowercase();
-                        if let Some(pos) = text_lower.find(&query_lower) {
-                            let start = pos.saturating_sub(30);
-                            let end = (pos + query.len() + 30).min(text.len());
-                            let mut snippet = text[start..end].to_string();
-                            if start > 0 {
-                                snippet = format!("...{}", snippet);
-                            }
-                            if end < text.len() {
-                                snippet = format!("{}...", snippet);
-                            }
-                            // Store chapter and page 0 (we'll navigate to chapter start)
-                            self.search_results.push((chapter_idx, 0, snippet));
+                    let text_lower = text.to_lowercase();
+                    if let Some(pos) = text_lower.find(&query_lower) {
+                        // Build snippet using char-level offsets to avoid
+                        // slicing in the middle of a multi-byte character.
+                        let chars: Vec<char> = text.chars().collect();
+                        // Map byte offset in lowercased text to a char index
+                        let mut byte_off = 0usize;
+                        let mut char_idx = 0usize;
+                        for (ci, ch) in text_lower.chars().enumerate() {
+                            if byte_off >= pos { char_idx = ci; break; }
+                            byte_off += ch.len_utf8();
+                            char_idx = ci + 1;
                         }
+                        let snippet_start = char_idx.saturating_sub(30);
+                        let snippet_end = (char_idx + query.chars().count() + 30).min(chars.len());
+                        let mut snippet: String = chars[snippet_start..snippet_end].iter().collect();
+                        if snippet_start > 0 { snippet.insert_str(0, "..."); }
+                        if snippet_end < chars.len() { snippet.push_str("..."); }
+                        self.search_results.push((chapter_idx, 0, snippet));
                     }
                 }
             }
@@ -1121,6 +1124,10 @@ impl SlowReaderApp {
 impl eframe::App for SlowReaderApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.repaint.begin_frame(ctx);
+        if slowcore::minimize::check_restore_signal("slowreader") {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         self.handle_keyboard(ctx);
 
         // Auto-save position periodically when reading
@@ -1135,11 +1142,13 @@ impl eframe::App for SlowReaderApp {
         }
 
         // Menu bar: always visible in normal mode, hover-to-show in fullscreen
+        // Keep visible while any dropdown menu is open so it doesn't vanish mid-use
         if self.fullscreen {
             let near_top = ctx.input(|i| {
                 i.pointer.hover_pos().map_or(false, |p| p.y < 40.0)
             });
-            self.fullscreen_menu_visible = near_top;
+            let any_menu_open = ctx.memory(|mem| mem.any_popup_open());
+            self.fullscreen_menu_visible = near_top || any_menu_open;
         }
         let mut win_action = WindowAction::None;
         if !self.fullscreen || self.fullscreen_menu_visible {

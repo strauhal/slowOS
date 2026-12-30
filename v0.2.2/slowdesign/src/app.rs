@@ -955,6 +955,8 @@ impl SlowDesignApp {
             if let Some(pos) = pointer_pos {
                 let page_pos = self.to_page_pos(pos, page_origin);
                 if self.tool == Tool::Select {
+                    // Exit text editing on any single click
+                    self.editing_text = false;
                     self.selected_id = None;
                     for element in self.document.elements.iter().rev() {
                         let r: Rect = element.rect.into();
@@ -1367,6 +1369,10 @@ impl SlowDesignApp {
 impl eframe::App for SlowDesignApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.repaint.begin_frame(ctx);
+        if slowcore::minimize::check_restore_signal("slowdesign") {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         // Load image textures - collect paths first to avoid borrow conflicts
         let images_to_load: Vec<(usize, PathBuf)> = self.document.elements.iter()
             .enumerate()

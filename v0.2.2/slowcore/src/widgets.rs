@@ -14,10 +14,15 @@ pub enum WindowAction {
 
 /// Draw close and minimize buttons at the left of the menu bar.
 /// Call this at the start of your `menu_bar` closure.
+/// Height matches egui menu_button items for visual harmony.
 ///
 /// Returns the action the user clicked (Close, Minimize, or None).
 pub fn window_control_buttons(ui: &mut Ui) -> WindowAction {
-    let btn_size = egui::vec2(14.0, 14.0);
+    // Match the height of egui's menu_button (text_height + 2*button_padding.y)
+    let text_height = ui.text_style_height(&egui::TextStyle::Button);
+    let pad_y = ui.spacing().button_padding.y;
+    let h = text_height + 2.0 * pad_y;
+    let btn_size = egui::vec2(h, h);
     let mut action = WindowAction::None;
 
     // Close button [X]
@@ -30,7 +35,7 @@ pub fn window_control_buttons(ui: &mut Ui) -> WindowAction {
             dither::draw_dither_hover(painter, close_rect);
         }
         // Draw X
-        let m = 3.0;
+        let m = (h * 0.25).round();
         painter.line_segment(
             [
                 close_rect.left_top() + egui::vec2(m, m),
@@ -62,7 +67,7 @@ pub fn window_control_buttons(ui: &mut Ui) -> WindowAction {
             dither::draw_dither_hover(painter, min_rect);
         }
         // Draw horizontal dash
-        let m = 3.0;
+        let m = (h * 0.25).round();
         painter.line_segment(
             [
                 egui::pos2(min_rect.left() + m, min_rect.center().y),
@@ -78,7 +83,7 @@ pub fn window_control_buttons(ui: &mut Ui) -> WindowAction {
     ui.add_space(4.0);
 
     // Thin vertical separator after the buttons
-    let sep_height = btn_size.y;
+    let sep_height = h;
     let (sep_rect, _) = ui.allocate_exact_size(egui::vec2(4.0, sep_height), egui::Sense::hover());
     if ui.is_rect_visible(sep_rect) {
         ui.painter().vline(
@@ -243,26 +248,5 @@ impl<'a> Widget for FileListItem<'a> {
         }
 
         response
-    }
-}
-
-/// Classic scrollbar styling (placeholder — uses default)
-pub struct SlowScrollArea {
-    pub max_height: f32,
-}
-
-impl SlowScrollArea {
-    pub fn new(max_height: f32) -> Self {
-        Self { max_height }
-    }
-
-    pub fn show<R>(
-        self,
-        ui: &mut Ui,
-        add_contents: impl FnOnce(&mut Ui) -> R,
-    ) -> egui::scroll_area::ScrollAreaOutput<R> {
-        egui::ScrollArea::vertical()
-            .max_height(self.max_height)
-            .show(ui, add_contents)
     }
 }

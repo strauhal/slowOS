@@ -564,6 +564,10 @@ impl SlowTermApp {
 impl eframe::App for SlowTermApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.repaint.begin_frame(ctx);
+        if slowcore::minimize::check_restore_signal("slowterm") {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         // Handle keyboard input FIRST so Tab can be used for autocomplete
         // before consume_special_keys removes Tab events
         self.handle_input(ctx);
@@ -688,12 +692,7 @@ impl eframe::App for SlowTermApp {
                 for (i, line_idx) in (start_line..end_line).enumerate() {
                     if let Some(line) = self.buffer.get(line_idx) {
                         let y = output_rect.min.y + i as f32 * line_height;
-                        let color = match line.kind {
-                            LineKind::Command => SlowColors::BLACK,
-                            LineKind::Stdout => SlowColors::BLACK,
-                            LineKind::Stderr => SlowColors::BLACK,
-                            LineKind::System => SlowColors::BLACK,
-                        };
+                        let color = SlowColors::BLACK;
                         // Prefix stderr lines with a marker
                         let text = match line.kind {
                             LineKind::Stderr => format!("! {}", line.text),

@@ -19,12 +19,46 @@ use egui::{
 use slowcore::animation::AnimationManager;
 use slowcore::dither;
 use slowcore::repaint::RepaintController;
+use slowcore::storage::config_dir;
 use slowcore::theme::SlowColors;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Load persisted date/time settings from the system settings file.
+/// Returns (use_24h_time, date_format).
+fn load_datetime_settings() -> (bool, u8) {
+    let path = config_dir("slowos").join("settings.json");
+    if let Ok(json) = std::fs::read_to_string(&path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json) {
+            let use_24h = val.get("use_24h_time").and_then(|v| v.as_bool()).unwrap_or(false);
+            let date_fmt = val.get("date_format").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+            return (use_24h, date_fmt);
+        }
+    }
+    (false, 0)
+}
+
+/// Save date/time settings back to the system settings file (merge, don't overwrite).
+fn save_datetime_settings(use_24h: bool, date_format: u8) {
+    let path = config_dir("slowos").join("settings.json");
+    let mut val: serde_json::Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("use_24h_time".into(), serde_json::json!(use_24h));
+        obj.insert("date_format".into(), serde_json::json!(date_format));
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&val) {
+        let _ = std::fs::write(path, json);
+    }
+}
 
 /// A desktop folder shortcut
 struct DesktopFolder {
@@ -282,6 +316,9 @@ impl DesktopApp {
             DesktopFolder { name: "midi", path: home.join("MIDI") },
         ];
 
+        // Load persisted date/time settings from system settings
+        let (saved_24h, saved_date_fmt) = load_datetime_settings();
+
         Self {
             process_manager: ProcessManager::new(),
             selected_icons: HashSet::new(),
@@ -290,7 +327,7 @@ impl DesktopApp {
             hovered_icon: None,
             show_about: false,
             show_shutdown: false,
-            status_message: "welcome to slowOS v0.2.1".to_string(),
+            status_message: "welcome to slowOS v0.2.2".to_string(),
             status_time: Instant::now(),
             frame_count: 0,
             animations: AnimationManager::new(),
@@ -300,8 +337,8 @@ impl DesktopApp {
             // Placeholder until CentralPanel runs; match typical Pi HDMI so early animations center sensibly.
             screen_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0)),
             last_frame_time: Instant::now(),
-            use_24h_time: false,
-            date_format: 0,
+            use_24h_time: saved_24h,
+            date_format: saved_date_fmt,
             show_search: false,
             search_query: String::new(),
             search_opened_frame: 0,
@@ -955,6 +992,7 @@ impl DesktopApp {
                                 .color(SlowColors::BLACK),
                         ).sense(Sense::click())).clicked() {
                             self.use_24h_time = !self.use_24h_time;
+                            save_datetime_settings(self.use_24h_time, self.date_format);
                         }
 
                         ui.add_space(8.0);
@@ -981,6 +1019,7 @@ impl DesktopApp {
                                 .color(SlowColors::BLACK),
                         ).sense(Sense::click())).clicked() {
                             self.date_format = (self.date_format + 1) % 4;
+                            save_datetime_settings(self.use_24h_time, self.date_format);
                         }
                     });
                 });
@@ -1031,60 +1070,75 @@ impl DesktopApp {
             });
     }
 
+    /// Restore a minimized window.
+    /// The actual unminimize happens via the signal file written by
+    /// `remove_minimized()` — each app polls `check_restore_signal()`
+    /// and issues `Minimized(false)` + `Focus` on itself.
+    fn restore_window(&self, _binary: &str) {
+        // Restore is handled by the signal file protocol:
+        // remove_minimized() writes a restore signal, the app picks it up
+        // next frame and brings itself to the front.
+    }
+
     /// Draw the about dialog
     fn draw_about(&mut self, ctx: &Context) {
         if !self.show_about {
             return;
         }
+        let screen = ctx.screen_rect();
+        let max_h = (screen.height() - 60.0).max(120.0);
         let resp = egui::Window::new("about slowOS")
             .collapsible(false)
             .resizable(false)
             .default_width(320.0)
+            .max_height(max_h)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(8.0);
-                    if let Some(tex) = self.icon_textures.get("hourglass_large") {
-                        // Source is 149x214; display at half-size for a crisp icon
-                        let img_size = Vec2::new(37.0, 53.0);
-                        ui.add(egui::Image::new((tex.id(), img_size)));
+                egui::ScrollArea::vertical().max_height(max_h - 50.0).show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(8.0);
+                        if let Some(tex) = self.icon_textures.get("hourglass_large") {
+                            // Source is 149x214; display at half-size for a crisp icon
+                            let img_size = Vec2::new(37.0, 53.0);
+                            ui.add(egui::Image::new((tex.id(), img_size)));
+                            ui.add_space(4.0);
+                        }
+                        ui.heading("slowOS");
                         ui.add_space(4.0);
-                    }
-                    ui.heading("slowOS");
-                    ui.add_space(4.0);
-                    ui.label("version 0.2.1");
-                    ui.add_space(12.0);
-                    ui.label("a minimal operating system");
-                    ui.label("for focused computing");
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(4.0);
+                        ui.label("version 0.2.2");
+                        ui.add_space(12.0);
+                        ui.label("a minimal operating system");
+                        ui.label("for focused computing");
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(4.0);
 
-                    // System info
-                    let num_apps = self.process_manager.apps().len();
-                    ui.label(format!("{} applications installed", num_apps));
+                        // System info
+                        let num_apps = self.process_manager.apps().len();
+                        ui.label(format!("{} applications installed", num_apps));
 
-                    let running = self.process_manager.running_count();
-                    if running > 0 {
-                        ui.label(format!("{} currently running", running));
-                    }
+                        let running = self.process_manager.running_count();
+                        if running > 0 {
+                            ui.label(format!("{} currently running", running));
+                        }
 
-                    ui.add_space(4.0);
+                        ui.add_space(4.0);
 
-                    let date = Local::now().format("%A, %B %d, %Y").to_string();
-                    ui.label(date);
+                        let date = Local::now().format("%A, %B %d, %Y").to_string();
+                        ui.label(date);
 
-                    ui.add_space(12.0);
-                    ui.label("the slow computer company");
+                        ui.add_space(12.0);
+                        ui.label("the slow computer company");
 
-                    ui.add_space(12.0);
-                    if ui.button("ok").clicked() {
-                        self.show_about = false;
-                    }
-                    ui.add_space(4.0);
+                        ui.add_space(12.0);
+                        if ui.button("ok").clicked() {
+                            self.show_about = false;
+                        }
+                        ui.add_space(4.0);
+                    });
                 });
             });
-        if let Some(r) = &resp { slowcore::dither::draw_window_shadow(ctx, r.response.rect); }
+        if let Some(r) = &resp { slowcore::dither::draw_window_shadow_large(ctx, r.response.rect); }
     }
 
     /// Draw the shutdown confirmation dialog
