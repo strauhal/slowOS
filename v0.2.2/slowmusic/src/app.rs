@@ -199,6 +199,13 @@ impl SlowMusicApp {
         }
     }
 
+    pub fn open_file(&mut self, path: PathBuf) {
+        self.add_file(path.clone());
+        if let Some(i) = self.library.tracks.iter().position(|track| track.path == path) {
+            self.play_track(i);
+        }
+    }
+
     pub fn add_file(&mut self, path: PathBuf) {
         // Don't add duplicates
         if self.library.tracks.iter().any(|t| t.path == path) { return; }

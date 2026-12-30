@@ -16,8 +16,7 @@ fn main() -> eframe::Result<()> {
         let mut app = SlowMusicApp::new(cc);
         if let Some(path) = initial_file {
             if path.exists() {
-                app.add_file(path);
-                app.play_track(0);
+                app.open_file(path);
             }
         }
         Box::new(app)

@@ -1514,7 +1514,7 @@ impl DesktopApp {
         ];
 
         let extensions = [
-            "epub", "txt", "rtf", "mp3", "wav", "midi", "mid", "png", "jpg", "jpeg", "gif", "bmp",
+            "epub", "txt", "rtf", "mp3", "m4a", "wav", "midi", "mid", "png", "jpg", "jpeg", "gif", "bmp",
             "pdf",
         ];
 
@@ -1576,7 +1576,7 @@ impl DesktopApp {
         let app = match ext.as_str() {
             "epub" => Some("slowreader"),
             "txt" | "rtf" => Some("slowwrite"),
-            "mp3" | "wav" => Some("slowmusic"),
+            "mp3" | "m4a" | "wav" => Some("slowmusic"),
             "midi" | "mid" => Some("slowmidi"),
             "png" | "jpg" | "jpeg" | "gif" | "bmp" | "pdf" => Some("slowview"),
             _ => None,
