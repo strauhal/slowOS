@@ -147,7 +147,7 @@ mod tests {
         assert_eq!(safe_slice_to(s, 3), "caf");
         assert_eq!(safe_slice_to(s, 4), "caf"); // mid-char, snaps back
         assert_eq!(safe_slice_to(s, 5), "café");
-        assert_eq!(safe_slice_from(s, 3), "fé");
+        assert_eq!(safe_slice_from(s, 3), "é");
     }
 
     #[test]

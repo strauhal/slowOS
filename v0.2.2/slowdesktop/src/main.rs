@@ -114,9 +114,11 @@ fn should_restart(restart_count: u32) -> bool {
 
 /// Run the desktop application
 fn run_desktop() -> Result<(), eframe::Error> {
+    // Panel-first: fill the X root (S99slowos sets 960×680 via xrandr when HDMI path works).
+    // Do **not** combine `with_inner_size` with `with_maximized` — on Pi+X11 that yields a small
+    // window pinned to a corner while the root stays large, so xwd + e-ink letterbox incorrectly.
     let options = NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([960.0, 680.0])
             .with_title("slowOS")
             .with_decorations(false)
             .with_maximized(true),

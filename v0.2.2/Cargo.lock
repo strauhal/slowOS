@@ -4122,6 +4122,7 @@ dependencies = [
  "serde",
  "serde_json",
  "slowcore",
+ "x11rb",
 ]
 
 [[package]]

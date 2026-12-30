@@ -196,7 +196,6 @@ pub fn menu_bar<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -
 /// Consume problematic key events to prevent unwanted egui behaviors.
 /// Call this at the start of your app's update() function.
 /// - Tab: prevents menu focus navigation and focus cycling
-/// - Cmd+/Cmd-: prevents zoom scaling
 pub fn consume_special_keys(ctx: &egui::Context) {
     consume_special_keys_with_tab(ctx, true, 0);
 }
@@ -206,7 +205,7 @@ pub fn consume_text_entry_keys(ctx: &egui::Context, tab_spaces: usize) {
     consume_special_keys_with_tab(ctx, false, tab_spaces);
 }
 
-/// Consume Tab and Cmd+/- key events.
+/// Consume Tab key events.
 /// Tab can optionally be replaced with spaces in text editors.
 ///
 /// Note: egui processes Tab in begin_frame() to set focus_direction, which
