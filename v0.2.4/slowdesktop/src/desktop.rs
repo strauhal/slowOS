@@ -1891,6 +1891,14 @@ impl eframe::App for DesktopApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.repaint.begin_frame(ctx);
 
+        // On macOS, eframe restores the saved position after creating the window.
+        #[cfg(target_os = "macos")]
+        if self.frame_count == 0 {
+            if let Some(command) = egui::ViewportCommand::center_on_screen(ctx) {
+                ctx.send_viewport_cmd(command);
+            }
+        }
+
         // Load icon textures on first frame
         self.load_icon_textures(ctx);
 

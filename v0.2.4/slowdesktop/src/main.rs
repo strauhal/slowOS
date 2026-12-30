@@ -113,7 +113,7 @@ fn run_desktop() -> Result<(), eframe::Error> {
             .with_inner_size([960.0, 680.0])
             .with_title("slowOS")
             .with_decorations(false)
-            .with_maximized(true),
+            .with_maximized(!cfg!(target_os = "macos")),
         ..Default::default()
     };
 
