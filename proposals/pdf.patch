@@ -1,0 +1,67 @@
+diff --git a/v0.2.4/slowview/src/app.rs b/v0.2.4/slowview/src/app.rs
+--- a/v0.2.4/slowview/src/app.rs
++++ b/v0.2.4/slowview/src/app.rs
+@@ -9,12 +9,14 @@
+     ColorImage, Context, Key, Rect, Stroke, TextureHandle,
+     TextureOptions, Vec2,
+ };
++use hayro::hayro_syntax::{Pdf, PdfData};
+ use slowcore::repaint::RepaintController;
+ use slowcore::storage::{documents_dir, FileBrowser};
+ use slowcore::theme::{menu_bar, SlowColors};
+ use slowcore::widgets::{status_bar, window_control_buttons, WindowAction};
+ use std::collections::{HashMap, HashSet};
+ use std::path::PathBuf;
++use std::sync::Arc;
+ 
+ /// Undoable file operation
+ #[derive(Clone)]
+@@ -41,8 +43,8 @@
+     failed_pages: HashSet<usize>,
+     /// Fallback text per page (extracted via lopdf)
+     page_text: HashMap<usize, String>,
+-    /// Raw PDF data for hayro rendering
+-    pdf_data: Vec<u8>,
++    /// Share the original file bytes across parses without copying the PDF.
++    pdf_data: PdfData,
+ }
+ 
+ pub struct SlowViewApp {
+@@ -158,10 +160,8 @@
+         // Load PDF with hayro (pure Rust PDF renderer)
+         match std::fs::read(&path) {
+             Ok(data) => {
+-                use hayro::hayro_syntax::Pdf;
+-                use std::sync::Arc;
+-                let arc_data: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(data.clone());
+-                match Pdf::new(arc_data) {
++                let pdf_data: PdfData = Arc::new(data);
++                match Pdf::new(Arc::clone(&pdf_data)) {
+                     Ok(pdf) => {
+                         let total_pages = pdf.pages().len();
+ 
+@@ -178,7 +178,7 @@
+                             page_textures: HashMap::new(),
+                             failed_pages: HashSet::new(),
+                             page_text: HashMap::new(),
+-                            pdf_data: data,
++                            pdf_data,
+                         }));
+                         self.loading = false;
+                     }
+@@ -207,13 +207,10 @@
+             let mut rendered = false;
+ 
+             // Re-parse PDF (hayro doesn't store parsed state across borrows)
+-            use hayro::hayro_syntax::Pdf;
+             use hayro::hayro_interpret::InterpreterSettings;
+             use hayro::RenderSettings;
+-            use std::sync::Arc;
+-
+-            let arc_data: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(pdf.pdf_data.clone());
+-            if let Ok(pdf_doc) = Pdf::new(arc_data) {
++
++            if let Ok(pdf_doc) = Pdf::new(Arc::clone(&pdf.pdf_data)) {
+                 if let Some(pdf_page) = pdf_doc.pages().get(page) {
+                     // Render at 150 DPI scale
+                     let scale = 150.0 / 72.0; // 72 is standard PDF points per inch

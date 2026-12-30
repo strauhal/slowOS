@@ -1,0 +1,4486 @@
+diff --git a/final/v0.2.4/slowmidi/src/app/input.rs b/v0.2.4/slowmidi/src/app/input.rs
+new file mode 100644
+index 0000000..8a787ba
+--- /dev/null
++++ b/v0.2.4/slowmidi/src/app/input.rs
+@@ -0,0 +1,564 @@
++use super::*;
++use live::Origin::Input;
++use midir::{MidiInput, MidiInputConnection};
++use std::sync::{
++    atomic::{AtomicBool, Ordering},
++    mpsc, Arc,
++};
++
++const QUEUE_SIZE: usize = 512;
++type Packet = (Instant, [u8; 3]);
++
++#[derive(Clone, PartialEq)]
++struct Port {
++    id: String,
++    name: String,
++}
++
++pub(super) struct Session {
++    port: Port,
++    _connection: Option<MidiInputConnection<()>>,
++    rx: mpsc::Receiver<Packet>,
++    overflow: Arc<AtomicBool>,
++    check: Instant,
++}
++
++#[derive(Default)]
++pub(super) struct Devices {
++    ports: Vec<Port>,
++    pending: Option<Packet>,
++    pub active: Option<Session>,
++    error: Option<&'static str>,
++}
++
++impl Devices {
++    pub fn status(&self) -> Option<&str> {
++        self.error
++            .or_else(|| self.active.as_ref().map(|s| s.port.name.as_str()))
++    }
++    fn scan(&mut self) -> bool {
++        self.ports.clear();
++        let Ok(input) = MidiInput::new("slowMidi scan") else {
++            return false;
++        };
++        for p in input.ports() {
++            if let Ok(name) = input.port_name(&p) {
++                self.ports.push(Port { id: p.id(), name });
++            }
++        }
++        true
++    }
++}
++
++fn connect(port: Port, ctx: Context) -> Option<Session> {
++    let input = MidiInput::new("slowMidi keyboard").ok()?;
++    let target = input
++        .ports()
++        .into_iter()
++        .find(|p| p.id() == port.id && input.port_name(p).ok().as_ref() == Some(&port.name))?;
++    let (tx, rx) = mpsc::sync_channel(QUEUE_SIZE);
++    let overflow = Arc::new(AtomicBool::new(false));
++    let flag = overflow.clone();
++    let connection = input
++        .connect(
++            &target,
++            "slowMidi input",
++            move |_, data, _| {
++                let &[status, pitch, value] = data else {
++                    return;
++                };
++                if pitch > 127 || value > 127 || !matches!(status >> 4, 8 | 9 | 11) {
++                    return;
++                }
++                if status >> 4 == 11 && !matches!(pitch, 120 | 123) {
++                    return;
++                }
++                if tx
++                    .try_send((Instant::now(), [status, pitch, value]))
++                    .is_err()
++                {
++                    flag.store(true, Ordering::Release);
++                }
++                ctx.request_repaint();
++            },
++            (),
++        )
++        .ok()?;
++    Some(Session {
++        port,
++        _connection: Some(connection),
++        rx,
++        overflow,
++        check: Instant::now(),
++    })
++}
++
++impl SlowMidiApp {
++    pub(super) fn input_menu(&mut self, ui: &mut egui::Ui) {
++        ui.label("MIDI input · local sound only");
++        if let Some(name) = self.live.input.status() {
++            ui.label(name);
++        }
++        if ui.button("refresh devices").clicked() {
++            if !self.live.input.scan() {
++                self.live.input.error = Some("MIDI unavailable");
++            } else if self.live.input.active.is_none() {
++                self.live.input.error = None;
++            }
++        }
++        if ui.button("off").clicked() {
++            self.switch_input(None, None, Instant::now());
++        }
++        for port in self.live.input.ports.clone() {
++            if ui.button(&port.name).on_hover_text(&port.id).clicked() {
++                let session = connect(port, ui.ctx().clone());
++                let error = session.is_none().then_some("connection failed");
++                self.switch_input(session, error, Instant::now());
++                ui.close_menu();
++            }
++        }
++    }
++
++    fn switch_input(
++        &mut self,
++        session: Option<Session>,
++        error: Option<&'static str>,
++        now: Instant,
++    ) {
++        self.finish(now);
++        self.expire(now, true);
++        self.reset_releases(None);
++        self.live.input.pending = None;
++        self.live.input.active = session;
++        self.live.input.error = error;
++    }
++    pub(super) fn packet(&mut self, (time, [status, pitch, v]): Packet) {
++        let src = Input(status & 15);
++        match status >> 4 {
++            9 if v != 0 => self.press(src, pitch, v, time),
++            8 | 9 => self.release(src, Some(pitch), time),
++            11 if matches!(pitch, 120 | 123) => {
++                self.release_where(|o| o == src, time);
++                self.reset_releases(Some(status & 15));
++            }
++            _ => {}
++        }
++    }
++    // Drain a bounded batch in callback order. A callback may have run
++    // since the frame timestamp. Keep the first later packet for next time.
++    pub(super) fn drain_input(&mut self, monitor: bool, until: Instant) -> bool {
++        // A deferred packet can coexist with a refilled channel.
++        let limit = QUEUE_SIZE + usize::from(self.live.input.pending.is_some());
++        for _ in 0..limit {
++            let input = &mut self.live.input;
++            let Some(session) = &input.active else { break };
++            let packet = match input
++                .pending
++                .take()
++                .map(Ok)
++                .unwrap_or_else(|| session.rx.try_recv())
++            {
++                Ok(packet) => packet,
++                Err(mpsc::TryRecvError::Empty) => break,
++                Err(mpsc::TryRecvError::Disconnected) => {
++                    session.overflow.store(true, Ordering::Release);
++                    return true;
++                }
++            };
++            let (at, [status, pitch, velocity]) = packet;
++            if at > until {
++                input.pending = Some(packet);
++                break;
++            }
++            if !monitor && status >> 4 == 9 && velocity != 0 {
++                if self.live.take.is_some() {
++                    self.accept_press(Input(status & 15), pitch, velocity, at, false);
++                } else {
++                    // While unfocused track only ownership, never start a voice.
++                    self.reserve_release(status & 15, pitch);
++                }
++            } else {
++                self.packet(packet);
++            }
++        }
++        false
++    }
++
++    pub(super) fn poll_frame(&mut self, ctx: &Context, allow: bool, now: Instant, keys: bool) {
++        self.poll_batch(ctx, allow, now, keys, Devices::scan);
++    }
++
++    #[cfg(test)]
++    fn poll_input(&mut self, ctx: &Context, allow: bool, now: Instant) {
++        self.poll_frame(ctx, allow, now, false);
++    }
++
++    #[cfg(test)]
++    fn poll_with(
++        &mut self,
++        ctx: &Context,
++        allow: bool,
++        now: Instant,
++        scan_ports: fn(&mut Devices) -> bool,
++    ) {
++        self.poll_batch(ctx, allow, now, false, scan_ports);
++    }
++
++    fn poll_batch(
++        &mut self,
++        ctx: &Context,
++        allow: bool,
++        now: Instant,
++        keys: bool,
++        scan_ports: fn(&mut Devices) -> bool,
++    ) {
++        // Process timestamped packets through the frame clock before the
++        // keyboard batch. Disconnect only after capturing both sources.
++        let disconnected = self.poll_failed(ctx, allow, now, scan_ports);
++        if keys {
++            self.keyboard(ctx, now, allow);
++        }
++        if disconnected {
++            self.switch_input(None, Some("disconnected · refresh devices"), now);
++        }
++    }
++
++    fn poll_failed(
++        &mut self,
++        ctx: &Context,
++        allow: bool,
++        now: Instant,
++        scan_ports: fn(&mut Devices) -> bool,
++    ) -> bool {
++        let Some(session) = &mut self.live.input.active else {
++            return false;
++        };
++        ctx.request_repaint_after(Duration::from_millis(500));
++        let scan = now >= session.check;
++        if scan {
++            session.check = now + Duration::from_millis(500);
++        }
++        let mut failed = session.overflow.load(Ordering::Acquire);
++        let port = session.port.clone();
++        failed |= self.drain_input(allow, now);
++        if scan && !failed {
++            failed = !scan_ports(&mut self.live.input) || !self.live.input.ports.contains(&port);
++            // Scanning can let a pre-cutoff callback finish enqueueing. Apply
++            // its releases before admitting keys, including on disconnect.
++            failed |= self.drain_input(allow, now);
++        }
++        if self.live.input.pending.is_some() {
++            ctx.request_repaint();
++        }
++        failed
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    fn mock(a: &mut SlowMidiApp, now: Instant) -> mpsc::SyncSender<Packet> {
++        let (tx, rx) = mpsc::sync_channel(QUEUE_SIZE);
++        let s = Session {
++            port: Port {
++                id: "mock".into(),
++                name: "test keyboard".into(),
++            },
++            _connection: None,
++            rx,
++            overflow: Arc::new(AtomicBool::new(false)),
++            check: now + Duration::from_secs(3600),
++        };
++        a.switch_input(Some(s), None, now);
++        tx
++    }
++    #[test]
++    fn simultaneous_inputs_fifo_zero_velocity_disconnect_reconnect() {
++        let mut a = SlowMidiApp::initial(std::env::temp_dir());
++        a.midi_out = Some(Box::new(|_| panic!("input echoed to output")));
++        let c = Context::default();
++        let now = Instant::now();
++        let at = |ms| now + Duration::from_millis(ms);
++        let tx = mock(&mut a, now);
++        a.record(now);
++        for (ms, msg) in [
++            (100, [144, 40, 70]),
++            (180, [128, 40, 0]),
++            (2000, [144, 60, 90]),
++            (2000, [145, 60, 80]),
++            (2000, [144, 67, 127]),
++            (2250, [144, 60, 65]),
++            (2500, [144, 60, 0]),
++            (2750, [128, 60, 64]),
++        ] {
++            tx.send((at(ms), msg)).unwrap();
++        }
++        a.poll_input(&c, true, at(2750));
++        assert!(a.live.down(60) && a.live.down(67) && !a.live.down(40));
++        a.press(live::Origin::Computer(Key::A), 60, 100, at(2750));
++        tx.send((at(3000), [177, 123, 0])).unwrap();
++        a.poll_input(&c, true, at(3000));
++        assert!(a.live.down(60));
++        drop(tx);
++        a.poll_input(&c, true, at(3250));
++        assert!(!a.live.down(60) && !a.live.down(67) && a.live.take.is_none());
++        assert!(
++            a.live.input.active.is_none()
++                && a.live.input.status().unwrap().contains("disconnected")
++        );
++        let notes: Vec<_> = a
++            .project
++            .notes
++            .iter()
++            .map(|n| (n.pitch, n.velocity, n.start, n.duration))
++            .collect();
++        assert_eq!(
++            notes,
++            [
++                (60, 90, 0., 1.),
++                (60, 80, 0., 2.),
++                (67, 127, 0., 2.5),
++                (60, 65, 0.5, 1.),
++                (60, 100, 1.5, 1.)
++            ]
++        );
++        let tx = mock(&mut a, at(3300));
++        tx.send((at(3350), [144, 72, 90])).unwrap();
++        a.poll_input(&c, true, at(3400));
++        assert!(a.live.down(72));
++        a.live
++            .input
++            .active
++            .as_ref()
++            .unwrap()
++            .overflow
++            .store(true, Ordering::Release);
++        a.poll_input(&c, true, at(3500));
++        assert!(!a.live.down(72) && a.live.input.active.is_none());
++        assert_eq!(a.project.notes.len(), 5);
++    }
++
++    #[test]
++    fn port_disappears_even_when_sender_survives() {
++        let mut a = SlowMidiApp::initial(std::env::temp_dir());
++        let now = Instant::now();
++        let c = Context::default();
++        let tx = mock(&mut a, now);
++        let later = now + Duration::from_secs(3601);
++        tx.send((later, [144, 64, 100])).unwrap();
++        a.poll_with(&c, true, later, |d| {
++            d.ports.push(Port {
++                id: "mock".into(),
++                name: "test keyboard".into(),
++            });
++            true
++        });
++        assert!(a.live.down(64));
++        a.poll_with(&c, true, later + Duration::from_secs(1), |d| {
++            d.ports.clear();
++            true
++        });
++        assert!(a.live.input.active.is_none() && !a.live.down(64));
++        assert!(tx.send((later, [144, 72, 90])).is_err());
++    }
++
++    #[test]
++    fn review_queued_at_focus_loss() {
++        let mut a = SlowMidiApp::initial(std::env::temp_dir());
++        let c = Context::default();
++        slowcore::SlowTheme::default().apply(&c);
++        let t = Instant::now() - Duration::from_secs(3);
++        let tx = mock(&mut a, t);
++        a.record(t);
++        let d = a.live.take.as_ref().unwrap().downbeat;
++        tx.send((d, [144, 60, 80])).unwrap();
++        tx.send((d + Duration::from_millis(100), [128, 60, 0]))
++            .unwrap();
++        super::super::tests::frame(
++            &mut a,
++            &c,
++            vec![egui::Event::WindowFocused(false)],
++            false,
++            false,
++        );
++        assert!(a.live.take.is_none() && !a.live.down(60));
++        assert_eq!(a.project.notes.len(), 1);
++    }
++    #[test]
++    fn review_lost_port_and_cc() {
++        let mut a = SlowMidiApp::initial(std::env::temp_dir());
++        let c = Context::default();
++        let t = Instant::now();
++        let tx = mock(&mut a, t);
++        a.record(t);
++        let d = a.live.take.as_ref().unwrap().downbeat;
++        for msg in [[144, 60, 80], [145, 60, 99], [176, 120, 0]] {
++            tx.send((d, msg)).unwrap();
++        }
++        a.poll_input(&c, true, d);
++        assert!(a.live.down(60));
++        drop(tx);
++        a.poll_input(&c, true, d + Duration::from_millis(500));
++        assert!(!a.live.down(60) && a.live.take.is_none() && a.modified);
++        assert_eq!(a.project.notes.len(), 2);
++        assert_eq!(a.project.notes[0].duration, 1. / 480.);
++        assert_eq!(a.project.notes[1].duration, 1.);
++        a.undo();
++        assert!(a.project.notes.is_empty());
++    }
++
++    #[test]
++    fn regression_stop_drains_to_cutoff_and_defers_future_press() {
++        let mut app = SlowMidiApp::initial(std::env::temp_dir());
++        let t = Instant::now();
++        let tx = mock(&mut app, t);
++        let ctx = Context::default();
++        app.record(t);
++        let d = app.live.take.as_ref().unwrap().downbeat;
++        app.poll_with(&ctx, true, d, |_| panic!());
++        for (ms, msg) in [
++            (10, [144, 61, 90]),
++            (135, [128, 61, 0]),
++            (136, [144, 62, 91]),
++        ] {
++            tx.send((d + Duration::from_millis(ms), msg)).unwrap();
++        }
++        app.finish(d + Duration::from_millis(135));
++        assert_eq!(app.project.notes.len(), 1);
++        assert_eq!(app.project.notes[0].pitch, 61);
++        assert!((app.project.notes[0].duration - 0.25).abs() < 1e-6);
++        assert!(!app.live.down(62));
++        app.poll_with(&ctx, true, d + Duration::from_millis(150), |_| panic!());
++        assert!(app.live.down(62));
++        app.switch_input(None, None, d + Duration::from_millis(160));
++        let tx = mock(&mut app, d + Duration::from_millis(170));
++        for msg in [[144, 62, 92], [128, 62, 0]] {
++            tx.send((d + Duration::from_millis(180), msg)).unwrap();
++        }
++        app.poll_with(&ctx, true, d + Duration::from_millis(200), |_| panic!());
++        assert!(!app.live.down(62));
++    }
++
++    #[test]
++    fn regression_deferred_packet_plus_full_queue() {
++        let mut app = SlowMidiApp::initial(std::env::temp_dir());
++        let t = Instant::now();
++        let tx = mock(&mut app, t);
++        app.record(t);
++        let d = app.live.take.as_ref().unwrap().downbeat;
++        tx.try_send((d, [144, 60, 80])).unwrap();
++        app.poll_with(
++            &Context::default(),
++            true,
++            d - Duration::from_nanos(1),
++            |_| panic!(),
++        );
++        assert!(!app.live.down(60));
++        for _ in 0..QUEUE_SIZE - 1 {
++            tx.try_send((d, [128, 50, 0])).unwrap();
++        }
++        tx.try_send((d + Duration::from_millis(125), [128, 60, 0]))
++            .unwrap();
++        app.finish(d + Duration::from_millis(250));
++        assert_eq!(app.project.notes.len(), 1);
++        assert_eq!(app.project.notes[0].duration, 0.25);
++    }
++
++    #[test]
++    fn repair_mixed_at_capacity() {
++        for disconnect in [false, true] {
++            let mut a = SlowMidiApp::initial(std::env::temp_dir());
++            let ctx = Context::default();
++            let t = Instant::now() - Duration::from_secs(3);
++            let tx = mock(&mut a, t);
++            a.live.enabled = true;
++            a.record(t);
++            let d = a.live.take.as_ref().unwrap().downbeat;
++            for p in 0..32 {
++                tx.send((d, [144, p, 80])).unwrap();
++            }
++            a.poll_with(&ctx, true, d, |_| panic!());
++            for p in 0..32 {
++                tx.send((d + Duration::from_millis(125), [128, p, 0]))
++                    .unwrap();
++            }
++            if disconnect {
++                drop(tx);
++            }
++            let key = |pressed| egui::Event::Key {
++                key: Key::A,
++                physical_key: Some(Key::A),
++                pressed,
++                repeat: false,
++                modifiers: egui::Modifiers::NONE,
++            };
++            super::super::tests::frame(&mut a, &ctx, vec![key(true), key(false)], false, true);
++            assert_eq!(a.project.notes.len(), 33);
++            assert!(a.project.notes[..32].iter().all(|n| n.duration == 0.25));
++            assert_eq!(a.project.notes[32].pitch, 60);
++            assert!(a.modified && !a.close_confirmed && a.live.take.is_none());
++            assert_eq!(a.live.input.active.is_none(), disconnect);
++        }
++    }
++
++    #[test]
++    fn timing_scan_delivery_at_capacity() {
++        thread_local! {
++            static LATE: std::cell::RefCell<Option<(mpsc::SyncSender<Packet>,Instant)>> = std::cell::RefCell::new(None);
++        }
++        for disconnect in [false, true] {
++            let mut a = SlowMidiApp::initial(std::env::temp_dir());
++            let t = Instant::now();
++            let tx = mock(&mut a, t);
++            a.live.enabled = true;
++            a.record(t);
++            let d = a.live.take.as_ref().unwrap().downbeat;
++            let now = d + Duration::from_millis(250);
++            for p in 0..32 {
++                tx.try_send((d, [144, p, 80])).unwrap();
++            }
++            let ctx = Context::default();
++            a.poll_with(&ctx, true, d, |_| panic!());
++            let port = a.live.input.active.as_ref().unwrap().port.clone();
++            if !disconnect {
++                a.live.input.ports.push(port);
++            }
++            a.live.input.active.as_mut().unwrap().check = now;
++            LATE.with(|s| *s.borrow_mut() = Some((tx.clone(), now)));
++            let mut raw = egui::RawInput::default();
++            for pressed in [true, false] {
++                raw.events.push(egui::Event::Key {
++                    key: egui::Key::A,
++                    physical_key: Some(egui::Key::A),
++                    pressed,
++                    repeat: false,
++                    modifiers: egui::Modifiers::NONE,
++                });
++            }
++            let _ = ctx.run(raw, |c| {
++                a.poll_batch(c, false, now, true, |_| {
++                    LATE.with(|s| {
++                        let (tx, at) = s.borrow_mut().take().unwrap();
++                        for p in 0..32 {
++                            tx.try_send((at, [128, p, 0])).unwrap();
++                        }
++                        tx.try_send((at, [144, 67, 84])).unwrap();
++                        tx.try_send((at + Duration::from_nanos(1), [144, 69, 85]))
++                            .unwrap();
++                    });
++                    true
++                })
++            });
++            assert_eq!(a.live.input.active.is_none(), disconnect);
++            a.finish(now);
++            assert_eq!(a.project.notes.len(), 34);
++            assert!(a.project.notes[..32].iter().all(|n| n.duration == 0.5));
++            assert_eq!(a.project.notes[32].pitch, 67);
++            assert_eq!(a.project.notes[33].pitch, 60);
++            if !disconnect {
++                a.drain_input(true, now + Duration::from_nanos(1));
++                assert!(a.live.down(69));
++            }
++        }
++    }
++}
+diff --git a/final/v0.2.4/slowmidi/src/app/live.rs b/v0.2.4/slowmidi/src/app/live.rs
+new file mode 100644
+index 0000000..99ffeac
+--- /dev/null
++++ b/v0.2.4/slowmidi/src/app/live.rs
+@@ -0,0 +1,484 @@
++use super::*;
++
++pub(super) const KEYS: [Key; 16] = [
++    Key::A,
++    Key::W,
++    Key::S,
++    Key::E,
++    Key::D,
++    Key::F,
++    Key::T,
++    Key::G,
++    Key::Y,
++    Key::H,
++    Key::U,
++    Key::J,
++    Key::K,
++    Key::O,
++    Key::L,
++    Key::P,
++];
++
++#[derive(Clone, Copy, PartialEq)]
++pub(super) enum Origin {
++    Computer(Key),
++    Input(u8),
++}
++// MIDI 1.0 has no note IDs. Keep FIFO positions even when monitoring
++// stops or a press cannot fit. Memory is bounded by channel/pitch pairs.
++#[derive(Default)]
++struct Releases {
++    pressed: u64,
++    released: u64,
++}
++
++struct Held {
++    ticket: u64,
++    origin: Origin,
++    pitch: u8,
++    note_index: Option<usize>,
++}
++// Keep the capture clock private. Distinct instants can round to the
++// same score beat, including an earlier callback delivered on a later drain.
++struct Attack {
++    note: MidiNote,
++    at: Instant,
++    keyboard: bool,
++}
++
++pub(super) struct Take {
++    pub downbeat: Instant,
++    origin: f32,
++    count_edges: [Instant; 3],
++    notes: Vec<Attack>,
++}
++
++impl Take {
++    fn count_step(&self, now: Instant) -> (usize, Instant) {
++        let i = self.count_edges.partition_point(|&edge| edge <= now);
++        (i + 1, self.count_edges.get(i).copied().unwrap_or(self.downbeat))
++    }
++
++    fn beat(&self, now: Instant, project: &MidiProject) -> Option<f32> {
++        let elapsed = now.checked_duration_since(self.downbeat)?;
++        Some(seconds_to_beat(
++            self.origin,
++            elapsed.as_secs_f32(),
++            project.tempo,
++            &project.tempo_changes,
++        ))
++    }
++}
++
++pub(super) enum End {
++    Beat(f32),
++    Time(Instant),
++}
++pub(super) struct Live {
++    pub enabled: bool,
++    pub reveal: bool,
++    pub base: u8,
++    held: Vec<Held>,
++    releases: HashMap<(u8, u8), Releases>,
++    monitored: HashSet<u8>,
++    pub take: Option<Take>,
++    pub synth: synth::Synth,
++    pub timed: Vec<(u8, End)>,
++    pub input: input::Devices,
++}
++
++impl Default for Live {
++    fn default() -> Self {
++        Self {
++            enabled: false,
++            reveal: false,
++            base: 60,
++            held: vec![],
++            releases: HashMap::new(),
++            monitored: HashSet::new(),
++            take: None,
++            synth: Default::default(),
++            timed: vec![],
++            input: Default::default(),
++        }
++    }
++}
++
++impl Live {
++    pub fn down(&self, pitch: u8) -> bool {
++        self.held.iter().any(|h| h.pitch == pitch)
++    }
++    fn sounding(&self, pitch: u8) -> bool {
++        self.down(pitch) || self.timed.iter().any(|(p, _)| *p == pitch)
++    }
++    fn shift(&mut self, delta: i16) {
++        self.reveal = self.enabled;
++        self.base = (self.base as i16 + 12 * delta).clamp(12, 108) as u8;
++    }
++}
++
++impl SlowMidiApp {
++    fn external(&self) -> bool {
++        self.midi_out.is_some() && self.live.input.active.is_none()
++    }
++    fn send(&mut self, msg: [u8; 3]) {
++        if let Some(out) = &mut self.midi_out {
++            out(msg);
++        }
++    }
++    fn start_audio(&self) {
++        if let Some(handle) = &self.audio_handle {
++            self.live.synth.start(handle);
++        }
++    }
++    pub(super) fn seconds_until(&self, end_beat: f32) -> f32 {
++        self.seconds_between(self.playhead, end_beat) as f32
++    }
++
++    pub(super) fn seconds_between(&self, start: f32, end_beat: f32) -> f64 {
++        let bpm = tempo_at_beat(start, self.project.tempo, &self.project.tempo_changes);
++        // A recorded hold can span tempo changes. Integrate its remaining
++        // beats instead of truncating playback to the preview time limit.
++        let mut cursor = start;
++
++        let mut tempo = bpm;
++        let mut seconds = 0.;
++        for change in self
++            .project
++            .tempo_changes
++            .iter()
++            .filter(|c| c.beat > start && c.beat < end_beat)
++        {
++            seconds += (change.beat as f64 - cursor as f64) * 60. / tempo as f64;
++            cursor = change.beat;
++            tempo = change.bpm;
++        }
++        seconds += (end_beat as f64 - cursor as f64).max(0.) * 60. / tempo as f64;
++        seconds
++    }
++    pub(super) fn timed_note(
++        &mut self,
++        pitch: u8,
++        velocity: u8,
++        beats: f32,
++        preview: Option<Instant>,
++    ) {
++        let mut seconds = self.seconds_until(self.playhead + beats);
++        if preview.is_some() {
++            seconds = seconds.min(8.);
++        }
++        if self.external() {
++            if !self.live.sounding(pitch) {
++                self.send([0x90, pitch, velocity]);
++            }
++            let end = preview.map_or(End::Beat(self.playhead + beats), |now| {
++                End::Time(now + Duration::from_secs_f32(seconds))
++            });
++            self.live.timed.push((pitch, end));
++        } else {
++            self.live.synth.note(pitch, velocity, Some(seconds));
++            self.start_audio();
++        }
++    }
++    pub(super) fn expire(&mut self, now: Instant, stop: bool) {
++        let mut ended = [false; 128];
++        self.live.timed.retain(|(pitch, end)| {
++            let done = stop
++                || match end {
++                    End::Beat(b) => self.playhead >= *b,
++                    End::Time(t) => now >= *t,
++                };
++            if done {
++                ended[*pitch as usize] = true;
++            }
++            !done
++        });
++        for (p, done) in ended.into_iter().enumerate() {
++            if done && !self.live.sounding(p as u8) {
++                self.send([0x80, p as u8, 0]);
++            }
++        }
++        if stop {
++            self.live.synth.stop_timed();
++        }
++    }
++
++    pub(super) fn press(&mut self, origin: Origin, pitch: u8, velocity: u8, now: Instant) {
++        self.accept_press(origin, pitch, velocity, now, true);
++    }
++
++    pub(super) fn reserve_release(&mut self, channel: u8, pitch: u8) -> u64 {
++        let queue = self.live.releases.entry((channel, pitch)).or_default();
++        queue.pressed = queue.pressed.wrapping_add(1);
++        queue.pressed
++    }
++
++    pub(super) fn reset_releases(&mut self, channel: Option<u8>) {
++        self.live
++            .releases
++            .retain(|&(ch, _), _| channel.is_some() && channel != Some(ch));
++    }
++
++    pub(super) fn accept_press(
++        &mut self,
++        origin: Origin,
++        pitch: u8,
++        velocity: u8,
++        now: Instant,
++        monitor: bool,
++    ) {
++        let ticket = match origin {
++            Origin::Computer(_) => 0,
++            Origin::Input(ch) => self.reserve_release(ch, pitch),
++        };
++        if self.live.held.len() >= synth::LIMIT {
++            return;
++        }
++        if monitor && self.live.monitored.insert(pitch) {
++            if self.external() {
++                if !self.live.sounding(pitch) {
++                    self.send([0x90, pitch, velocity]);
++                }
++            } else {
++                self.live.synth.note(pitch, velocity, None);
++                self.start_audio();
++            }
++        }
++        // Release updates this slot in place, even for reverse note-offs.
++        let note_index = self.live.take.as_mut().and_then(|take| {
++            let start = take.beat(now, &self.project)?;
++            let index = take.notes.len();
++            take.notes.push(Attack {
++                note: MidiNote {
++                    pitch,
++                    start,
++                    duration: 0.,
++                    velocity,
++                },
++                at: now,
++                keyboard: matches!(origin, Origin::Computer(_)),
++            });
++            Some(index)
++        });
++        self.live.held.push(Held {
++            ticket,
++            origin,
++            pitch,
++            note_index,
++        });
++    }
++    pub(super) fn release(&mut self, origin: Origin, pitch: Option<u8>, now: Instant) {
++        let ticket = match (origin, pitch) {
++            (Origin::Input(ch), Some(p)) => {
++                let Some(queue) = self.live.releases.get_mut(&(ch, p)) else {
++                    return;
++                };
++                queue.released = queue.released.wrapping_add(1);
++                let ticket = queue.released;
++                if queue.pressed == ticket {
++                    self.live.releases.remove(&(ch, p));
++                }
++                ticket
++            }
++            _ => 0,
++        };
++        if let Some(i) = self.live.held.iter().position(|h| {
++            h.origin == origin && h.ticket == ticket && pitch.map_or(true, |p| p == h.pitch)
++        }) {
++            self.end_hold(i, now);
++        }
++    }
++
++    fn end_hold(&mut self, i: usize, now: Instant) {
++        let h = self.live.held.remove(i);
++        if !self.live.down(h.pitch) && self.live.monitored.remove(&h.pitch) {
++            self.live.synth.release(h.pitch);
++            if self.external() && !self.live.sounding(h.pitch) {
++                self.send([0x80, h.pitch, 0]);
++            }
++        }
++        if let (Some(index), Some(take)) = (h.note_index, &mut self.live.take) {
++            let start = take.notes[index].note.start;
++            let end = take.beat(now, &self.project).unwrap_or(start);
++            take.notes[index].note.duration = (end - start).max(1. / 480.);
++        }
++    }
++    pub(super) fn release_where(&mut self, filter: impl Fn(Origin) -> bool, now: Instant) {
++        // Forced cleanup ends sound and capture, but consumes no physical off.
++        while let Some(i) = self.live.held.iter().position(|h| filter(h.origin)) {
++            self.end_hold(i, now);
++        }
++    }
++    pub(super) fn finish(&mut self, now: Instant) {
++        if self.live.take.is_some() {
++            self.drain_input(false, now);
++        }
++        self.release_where(|_| true, now);
++        if let Some(mut take) = self.live.take.take() {
++            self.playing = false;
++            self.play_start_time = None;
++            self.expire(now, true);
++            self.playhead = take.beat(now, &self.project).unwrap_or(take.origin);
++            if !take.notes.is_empty() {
++                self.save_undo_state();
++                // MIDI through the frame clock precedes its keyboard batch.
++                // Stable ties retain callback order and keyboard event order.
++                take.notes.sort_by(|a, b| {
++                    a.note.start.total_cmp(&b.note.start)
++                        .then_with(|| a.at.cmp(&b.at))
++                        .then_with(|| a.keyboard.cmp(&b.keyboard))
++                });
++                self.project.notes.extend(take.notes.into_iter().map(|a| a.note));
++                self.modified = true;
++            }
++        }
++    }
++    pub(super) fn record(&mut self, now: Instant) {
++        if self.live.take.is_some() {
++            self.finish(now);
++            return;
++        }
++        if self.playing {
++            self.toggle_playback();
++        }
++        // Existing input holds own their FIFO slots until their real note-offs.
++        // Their start is None, just like notes pressed during the count-in.
++        self.expire(now, true);
++        let bpm = tempo_at_beat(
++            self.playhead,
++            self.project.tempo,
++            &self.project.tempo_changes,
++        );
++        // Round each cumulative edge once, from the same count-in origin.
++        let edge = |n: u32| now + Duration::from_secs_f64(60. * n as f64 / bpm as f64);
++        self.live.take = Some(Take {
++            downbeat: edge(4),
++            origin: self.playhead,
++            count_edges: [edge(1), edge(2), edge(3)],
++            notes: vec![],
++        });
++        self.live.synth.count(bpm);
++        self.start_audio();
++    }
++    pub(super) fn advance_take(&mut self, now: Instant, ctx: &Context) {
++        if let Some(t) = &self.live.take {
++            if now < t.downbeat {
++                ctx.request_repaint_after(t.count_step(now).1.duration_since(now));
++            } else if !self.playing {
++                let downbeat = t.downbeat;
++                self.toggle_playback();
++                self.play_start_time = Some(downbeat);
++            }
++        }
++    }
++    pub(super) fn keyboard(&mut self, ctx: &Context, now: Instant, monitor: bool) {
++        if !self.live.enabled {
++            return;
++        }
++        let mut ended = false;
++        ctx.input_mut(|i| {
++            i.events.retain(|event| {
++                // A final batch can contain a complete tap before the boundary.
++                // Leave stop events for the transport and ignore later keys.
++                if ended || matches!(event, egui::Event::WindowFocused(false)) {
++                    ended = true;
++                    return true;
++                }
++                let egui::Event::Key {
++                    key,
++                    pressed,
++                    repeat,
++                    physical_key,
++                    modifiers,
++                    ..
++                } = event
++                else {
++                    return true;
++                };
++                if self.live.take.is_some()
++                    && *pressed
++                    && !repeat
++                    && modifiers.is_none()
++                    && matches!(key, Key::Space | Key::Escape)
++                {
++                    ended = true;
++                    return true;
++                }
++                // Pitch follows the layout at key-down. Release follows the switch
++                // even if a layout or modifier change produces a different letter.
++                let origin = Origin::Computer(physical_key.unwrap_or(*key));
++                if !pressed {
++                    self.release(origin, None, now);
++                    return true;
++                }
++                let Some(offset) = KEYS.iter().position(|k| k == key) else {
++                    return true;
++                };
++                if !modifiers.is_none() {
++                    return true;
++                }
++                if !repeat && !self.live.held.iter().any(|h| h.origin == origin) {
++                    self.accept_press(origin, self.live.base + offset as u8, 100, now, monitor);
++                }
++                false
++            })
++        });
++    }
++    pub(super) fn keyboard_menu(&mut self, ui: &mut egui::Ui) {
++        if ui
++            .checkbox(&mut self.live.enabled, "computer keyboard")
++            .changed()
++        {
++            self.live.reveal = self.live.enabled;
++            if !self.live.enabled {
++                self.release_where(|o| matches!(o, Origin::Computer(_)), Instant::now());
++            }
++        }
++        ui.monospace(" W E   T Y U   O P");
++        ui.monospace("A S D F G H J K L");
++        ui.horizontal(|ui| {
++            if ui
++                .add_enabled(self.live.base > 12, egui::Button::new("octave -"))
++                .clicked()
++            {
++                self.live.shift(-1);
++            }
++            ui.label(format!("A = {}", Self::note_name(self.live.base)));
++            if ui
++                .add_enabled(self.live.base < 108, egui::Button::new("octave +"))
++                .clicked()
++            {
++                self.live.shift(1);
++            }
++        });
++        ui.separator();
++        self.input_menu(ui);
++    }
++    pub(super) fn live_status(&self, now: Instant) -> String {
++        let mut s = String::new();
++        if let Some(t) = &self.live.take {
++            if now < t.downbeat {
++                s.push_str(&format!("count {} / 4 | ", t.count_step(now).0));
++            } else {
++                s.push_str("recording | ");
++            }
++        }
++        if self.live.enabled {
++            s.push_str(&format!("A={} ", Self::note_name(self.live.base)));
++        }
++        for h in self.live.held.iter().take(6) {
++            s.push_str(&Self::note_name(h.pitch));
++            s.push(' ');
++        }
++        if self.live.held.len() > 6 {
++            s.push_str(&format!("+{} ", self.live.held.len() - 6));
++        }
++        if let Some(name) = self.live.input.status() {
++            s.push_str(&format!(
++                "in: {} | ",
++                name.chars().take(30).collect::<String>()
++            ));
++        }
++        s
++    }
++}
+diff --git a/final/v0.2.4/slowmidi/src/app/live_tests.rs b/v0.2.4/slowmidi/src/app/live_tests.rs
+new file mode 100644
+index 0000000..a97d673
+--- /dev/null
++++ b/v0.2.4/slowmidi/src/app/live_tests.rs
+@@ -0,0 +1,1286 @@
++use super::tests::{click, frame};
++use super::*;
++use egui::{Event, Modifiers, ViewportCommand, ViewportId};
++use live::Origin::Computer;
++use std::{cell::RefCell, rc::Rc};
++
++fn setup() -> (SlowMidiApp, Context) {
++    let ctx = Context::default();
++    slowcore::SlowTheme::default().apply(&ctx);
++    (SlowMidiApp::initial(std::env::temp_dir()), ctx)
++}
++fn key(key: Key, pressed: bool) -> Event {
++    Event::Key {
++        key,
++        physical_key: Some(key),
++        pressed,
++        repeat: false,
++        modifiers: Modifiers::NONE,
++    }
++}
++fn output(app: &mut SlowMidiApp) -> Rc<RefCell<Vec<[u8; 3]>>> {
++    let log = Rc::new(RefCell::new(vec![]));
++    let copy = log.clone();
++    app.midi_out = Some(Box::new(move |msg| copy.borrow_mut().push(msg)));
++    log
++}
++
++#[test]
++fn mapping_chord_repeat_and_focus() {
++    let (mut a, c) = setup();
++    let log = output(&mut a);
++    a.live.enabled = true;
++    for (row, offsets) in [
++        ("ASDFGHJKL", vec![0, 2, 4, 5, 7, 9, 11, 12, 14]),
++        ("WETYUOP", vec![1, 3, 6, 8, 10, 13, 15]),
++    ] {
++        for (letter, n) in row.chars().zip(offsets) {
++            let k = Key::from_name(&letter.to_string()).unwrap();
++            frame(&mut a, &c, vec![key(k, true), key(k, true)], false, false);
++            assert!(a.live.down(60 + n));
++        }
++    }
++    assert_eq!(log.borrow().len(), 16);
++    assert!(!a.fullscreen && a.edit_tool == EditTool::Draw);
++    frame(&mut a, &c, vec![key(Key::D, false)], false, false);
++    assert!(a.live.down(60) && !a.live.down(64));
++    frame(&mut a, &c, vec![Event::WindowFocused(false)], false, false);
++    assert_eq!(log.borrow().len(), 32);
++    for p in 60..76 {
++        assert!(log.borrow().contains(&[0x80, p, 0]) && !a.live.down(p));
++    }
++}
++
++#[test]
++fn menu_octaves_toggle_and_visible_notes() {
++    let (mut a, c) = setup();
++    let log = output(&mut a);
++    click(&mut a, &c, "keyboard");
++    click(&mut a, &c, "computer keyboard");
++    assert!(a.live.enabled);
++    let out = frame(
++        &mut a,
++        &c,
++        vec![key(Key::A, true), key(Key::D, true)],
++        false,
++        false,
++    );
++    assert!(out
++        .shapes
++        .iter()
++        .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("C4 E4"))));
++    click(&mut a, &c, "octave +");
++    frame(&mut a, &c, vec![key(Key::S, true)], false, false);
++    assert!(a.live.down(60) && a.live.down(64) && a.live.down(74));
++    click(&mut a, &c, "octave -");
++    frame(&mut a, &c, vec![key(Key::S, false)], false, false);
++    assert_eq!(log.borrow().last(), Some(&[0x80, 74, 0]));
++    click(&mut a, &c, "computer keyboard");
++    assert!(!a.live.enabled && !a.live.down(60) && !a.live.down(64));
++    for _ in 0..10 {
++        click(&mut a, &c, "octave -");
++    }
++    assert_eq!(a.live.base, 12);
++    for _ in 0..12 {
++        click(&mut a, &c, "octave +");
++    }
++    assert_eq!(a.live.base, 108);
++}
++
++#[test]
++fn shortcuts_and_typing() {
++    let (mut a, c) = setup();
++    frame(
++        &mut a,
++        &c,
++        vec![key(Key::E, true), key(Key::F, true)],
++        false,
++        false,
++    );
++    assert!(a.edit_tool == EditTool::Erase && a.fullscreen && !a.live.down(63));
++    a.live.enabled = true;
++    a.project.notes.push(MidiNote::new(48, 0., 1.));
++    let mut cmd = key(Key::A, true);
++    if let Event::Key { modifiers, .. } = &mut cmd {
++        *modifiers = Modifiers::COMMAND;
++    }
++    let _ = c.run(
++        egui::RawInput {
++            events: vec![cmd],
++            modifiers: Modifiers::COMMAND,
++            ..Default::default()
++        },
++        |ctx| a.draw(ctx, false),
++    );
++    assert_eq!(a.selected_notes, vec![0]);
++    assert!(!a.live.down(60));
++    a.browse(true);
++    a.save_filename.clear();
++    frame(
++        &mut a,
++        &c,
++        vec![key(Key::D, true), Event::Text("d".into())],
++        false,
++        false,
++    );
++    assert!(a.edit_tool == EditTool::Erase && !a.live.down(64));
++    a.cancel_dialog();
++    let mut text = String::new();
++    for events in [vec![], vec![key(Key::S, true), Event::Text("s".into())]] {
++        let _ = c.run(
++            egui::RawInput {
++                events,
++                ..Default::default()
++            },
++            |ctx| {
++                egui::TopBottomPanel::top("test").show(ctx, |ui| {
++                    ui.text_edit_singleline(&mut text).request_focus();
++                });
++                a.draw(ctx, false);
++            },
++        );
++    }
++    assert_eq!(text, "s");
++    assert!(!a.live.down(62));
++}
++
++#[test]
++fn stationary_preview_and_shared_pitch() {
++    let (mut a, _) = setup();
++    let log = output(&mut a);
++    let now = Instant::now();
++    a.play_note(60, 0.5);
++    a.expire(now + Duration::from_millis(249), false);
++    assert_eq!(log.borrow().len(), 1);
++    a.expire(now + Duration::from_millis(300), false);
++    assert_eq!(*log.borrow(), [[144, 60, 100], [128, 60, 0]]);
++    assert_eq!(a.playhead, 0.);
++    a.press(Computer(Key::D), 64, 100, now);
++    a.timed_note(64, 80, 1., None);
++    a.expire(now, true);
++    assert_eq!(log.borrow().len(), 3);
++    a.release(Computer(Key::D), None, now);
++    assert_eq!(log.borrow().last(), Some(&[128, 64, 0]));
++}
++
++#[test]
++fn count_cancel_empty_and_tempo_overdub() {
++    let (mut a, c) = setup();
++    let t = Instant::now();
++    let at = |ms| t + Duration::from_millis(ms);
++    a.playhead = 2.;
++    a.project.tempo_changes = vec![
++        TempoChange { beat: 2., bpm: 60 },
++        TempoChange { beat: 3., bpm: 120 },
++    ];
++    a.project.notes.push(MidiNote::new(40, 2., 1.));
++    let before = serde_json::to_vec(&a.project).unwrap();
++    a.record(t);
++    a.record(at(100));
++    assert!(a.live.take.is_none());
++    a.record(t);
++    a.finish(at(4000));
++    assert!(!a.modified && a.undo_stack.is_empty());
++    a.record(t);
++    for i in 0..4 {
++        assert!(a
++            .live_status(at(i * 1000))
++            .contains(&format!("count {} / 4", i + 1)));
++    }
++    a.press(Computer(Key::D), 64, 100, at(3999));
++    a.release(Computer(Key::D), None, at(4100));
++    a.advance_take(at(4100), &c);
++    a.update_playback(at(4100));
++    assert!(a.triggered_notes.contains(&0));
++    a.press(Computer(Key::A), 60, 100, at(4500));
++    a.press(Computer(Key::S), 62, 100, at(4500));
++    a.release(Computer(Key::S), None, at(5000));
++    a.update_playback(at(7500));
++    assert_eq!(a.playhead, 8.);
++    a.finish(at(7500));
++    assert_eq!(a.project.notes.len(), 3);
++    // Equal starts retain A then S, even though S was released first.
++    assert_eq!(
++        &a.project.notes[1..],
++        &[
++            MidiNote {
++                pitch: 60,
++                start: 2.5,
++                duration: 5.5,
++                velocity: 100
++            },
++            MidiNote {
++                pitch: 62,
++                start: 2.5,
++                duration: 0.5,
++                velocity: 100
++            },
++        ]
++    );
++    assert!(a.modified && !a.playing);
++    let path = std::env::temp_dir().join(format!("take-{}.json", std::process::id()));
++    a.save_to_path(path.clone(), false);
++    assert!(!a.modified);
++    let data = std::fs::read(&path).unwrap();
++    assert_eq!(
++        serde_json::to_vec(&SlowMidiApp::decode(&data).unwrap().0).unwrap(),
++        data
++    );
++    std::fs::remove_file(path).unwrap();
++    a.undo();
++    assert_eq!(serde_json::to_vec(&a.project).unwrap(), before);
++    a.redo();
++    assert_eq!(serde_json::to_vec(&a.project).unwrap(), data);
++}
++
++#[test]
++fn close_during_first_take_prompts_before_exit() {
++    let (mut a, c) = setup();
++    let t = Instant::now() - Duration::from_secs(3);
++    a.record(t);
++    a.press(Computer(Key::A), 60, 100, t + Duration::from_secs(2));
++    let out = frame(&mut a, &c, vec![], false, true);
++    assert!(a.modified && a.modal_open() && !a.live.down(60));
++    assert!(out.viewport_output[&ViewportId::ROOT]
++        .commands
++        .iter()
++        .any(|cmd| matches!(cmd, ViewportCommand::CancelClose)));
++}
++
++#[test]
++fn nested_same_pitch_midi_roundtrip_and_transport() {
++    let (mut a, _) = setup();
++    let log = output(&mut a);
++    a.project.notes = vec![
++        MidiNote::new(60, 0., 3.),
++        MidiNote {
++            pitch: 60,
++            start: 1.,
++            duration: 0.05,
++            velocity: 83,
++        },
++    ];
++    let bytes = a.export_midi().unwrap();
++    let mut notes = SlowMidiApp::decode(&bytes).unwrap().0.notes;
++    notes.sort_by(|a, b| a.start.total_cmp(&b.start));
++    assert_eq!(notes.len(), 2);
++    assert_eq!(notes[0].duration, 3.);
++    assert!((notes[1].duration - 0.05).abs() < 0.003 && notes[1].velocity == 83);
++    a.toggle_playback();
++    let t = a.play_start_time.unwrap();
++    for ms in [10, 510, 540, 1499, 1500] {
++        let now = t + Duration::from_millis(ms);
++        a.update_playback(now);
++        a.expire(now, false);
++        assert_eq!(log.borrow().len(), if ms < 1500 { 1 } else { 2 });
++    }
++    assert_eq!(log.borrow().last(), Some(&[128, 60, 0]));
++}
++
++#[test]
++fn record_button_and_cancel_with_space() {
++    let (mut a, c) = setup();
++    click(&mut a, &c, "record");
++    assert!(a.live.take.is_some());
++    frame(&mut a, &c, vec![key(Key::Space, true)], false, false);
++    assert!(a.live.take.is_none() && !a.playing && !a.modified);
++}
++
++#[test]
++fn minimum_window_keeps_transport_and_keyboard_in_bounds() {
++    let (mut a, c) = setup();
++    a.live.enabled = true;
++    a.live.reveal = true;
++    let mut out = None;
++    for _ in 0..3 {
++        out = Some(c.run(
++            egui::RawInput {
++                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(560., 400.))),
++                ..Default::default()
++            },
++            |ctx| a.draw(ctx, false),
++        ));
++    }
++    let output = out.unwrap();
++    for label in ["keyboard", "help", "record", "insert", "A", "P"] {
++        assert!(output.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==label && t.pos.x>=0. && t.pos.x+t.galley.size().x<=560. && t.pos.y>=0. && t.pos.y+t.galley.size().y<=400.)),"{label}");
++    }
++}
++#[test]
++fn review_adjacent_attacks() {
++    let (mut a, _) = setup();
++    let log = output(&mut a);
++    a.project.notes = vec![
++        MidiNote::new(60, 0., 1.),
++        MidiNote {
++            pitch: 60,
++            start: 1.,
++            duration: 1.,
++            velocity: 44,
++        },
++    ];
++    a.toggle_playback();
++    let t = a.play_start_time.unwrap();
++    for ms in [10, 490, 510, 1010] {
++        let n = t + Duration::from_millis(ms);
++        a.update_playback(n);
++        a.expire(n, false);
++    }
++    assert_eq!(
++        &*log.borrow(),
++        &[[144, 60, 100], [128, 60, 0], [144, 60, 44], [128, 60, 0]]
++    );
++}
++#[test]
++fn review_downbeat() {
++    let (mut a, c) = setup();
++    let log = output(&mut a);
++    a.project.notes.push(MidiNote::new(48, 0., 0.25));
++    let t = Instant::now();
++    a.record(t);
++    let d = a.live.take.as_ref().unwrap().downbeat;
++    for ms in [0, 250, 500] {
++        let n = d + Duration::from_millis(ms);
++        a.advance_take(n, &c);
++        a.update_playback(n);
++        a.expire(n, false);
++        println!("{ms} ms {:?}", log.borrow());
++        assert_eq!(log.borrow().len(), if ms == 0 { 1 } else { 2 });
++    }
++}
++#[test]
++fn review_octave_collision() {
++    let (mut a, c) = setup();
++    let log = output(&mut a);
++    a.live.enabled = true;
++    frame(&mut a, &c, vec![key(Key::K, true)], false, false);
++    a.live.base += 12;
++    frame(
++        &mut a,
++        &c,
++        vec![key(Key::A, true), key(Key::K, false)],
++        false,
++        false,
++    );
++    assert!(a.live.down(72));
++    let mut e = key(Key::A, false);
++    if let Event::Key { modifiers, .. } = &mut e {
++        *modifiers = Modifiers::SHIFT;
++    }
++    frame(&mut a, &c, vec![e], false, false);
++    assert_eq!(&*log.borrow(), &[[144, 72, 100], [128, 72, 0]]);
++}
++#[test]
++fn review_logical_change() {
++    let (mut a, c) = setup();
++    let log = output(&mut a);
++    a.live.enabled = true;
++    frame(&mut a, &c, vec![key(Key::A, true)], false, false);
++    let mut e = key(Key::Q, false);
++    if let Event::Key { physical_key, .. } = &mut e {
++        *physical_key = Some(Key::A);
++    }
++    frame(&mut a, &c, vec![e], false, false);
++    assert_eq!(&*log.borrow(), &[[144, 60, 100], [128, 60, 0]]);
++}
++#[test]
++fn review_cmd_a_released_same_frame() {
++    let (mut a, c) = setup();
++    a.live.enabled = true;
++    a.project.notes.push(MidiNote::new(50, 0., 1.));
++    let mut e = key(Key::A, true);
++    if let Event::Key { modifiers, .. } = &mut e {
++        *modifiers = Modifiers::COMMAND;
++    }
++    frame(&mut a, &c, vec![e, key(Key::A, false)], false, false);
++    assert_eq!(a.selected_notes, vec![0]);
++}
++#[test]
++fn review_cmd_e() {
++    let (mut a, c) = setup();
++    a.live.enabled = true;
++    let mut e = key(Key::E, true);
++    if let Event::Key { modifiers, .. } = &mut e {
++        *modifiers = Modifiers::COMMAND;
++    }
++    let _ = c.run(
++        egui::RawInput {
++            events: vec![e],
++            modifiers: Modifiers::COMMAND,
++            ..Default::default()
++        },
++        |ctx| a.draw(ctx, false),
++    );
++    assert!(
++        a.edit_tool == EditTool::Draw,
++        "erase={}",
++        a.edit_tool == EditTool::Erase
++    );
++}
++#[test]
++fn review_json_mid_metadata() {
++    let (mut a, _) = setup();
++    a.project.time_signature_num = 3;
++    a.project.time_sig_changes.push(TimeSigChange {
++        beat: 8.,
++        num: 6,
++        den: 8,
++    });
++    a.project.key_sig_changes.push(KeySigChange {
++        beat: 4.,
++        accidentals: -2,
++    });
++    a.project.tempo_changes = vec![
++        TempoChange { beat: 2., bpm: 90 },
++        TempoChange { beat: 5., bpm: 92 },
++    ];
++    a.project.notes.push(MidiNote::new(60, 0., 8.));
++    let dir = TestDir::new("round");
++    for ext in ["json", "mid"] {
++        let p = dir.0.join(format!("round.{ext}"));
++        a.modified = true;
++        a.save_to_path(p.clone(), true);
++        assert!(!a.modified);
++        let (b, _, _) = SlowMidiApp::decode(&std::fs::read(p).unwrap()).unwrap();
++        println!("{ext} {}", serde_json::to_string(&b).unwrap());
++        assert_eq!(
++            (
++                b.time_signature_num,
++                b.time_sig_changes.len(),
++                b.key_sig_changes.len(),
++                b.tempo_changes.len()
++            ),
++            (3, 1, 1, 2)
++        );
++    }
++}
++#[test]
++fn review_overlap_limit() {
++    let (mut a, _) = setup();
++    a.project.notes = vec![MidiNote::new(60, 0., 1.); 15];
++    assert_eq!(
++        SlowMidiApp::decode(&a.export_midi().unwrap())
++            .unwrap()
++            .0
++            .notes
++            .len(),
++        15
++    );
++    let dir = TestDir::new("prior.mid");
++    let p = dir.0.join("prior.mid");
++    std::fs::write(&p, b"original").unwrap();
++    a.project.notes.push(MidiNote::new(60, 0., 1.));
++    a.modified = true;
++    a.request(PendingAction::Close);
++    a.save_to_path(p.clone(), true);
++    assert!(a.modified && !a.close_confirmed && a.file_error.is_some());
++    assert_eq!(std::fs::read(p).unwrap(), b"original");
++}
++#[test]
++fn review_count_and_interrupt() {
++    let (mut a, c) = setup();
++    a.project.tempo = 137;
++    a.playhead = 7.;
++    a.project.tempo_changes = vec![
++        TempoChange { beat: 8., bpm: 60 },
++        TempoChange { beat: 9., bpm: 180 },
++    ];
++    let t = Instant::now();
++    a.record(t);
++    let d = a.live.take.as_ref().unwrap().downbeat;
++    assert!(((d - t).as_secs_f64() - 240. / 137.).abs() < 1e-8);
++    a.packet((d - Duration::from_nanos(1), [144, 59, 100]));
++    a.packet((d, [144, 60, 99]));
++    let end = d + Duration::from_secs_f64(60. / 137. + 1.5);
++    a.advance_take(end, &c);
++    a.update_playback(end);
++    a.finish(end);
++    assert_eq!(a.project.notes.len(), 1);
++    assert!((a.project.notes[0].duration - 3.5).abs() < 0.00001);
++    a.undo();
++    a.record(t);
++    a.finish(t);
++    a.redo();
++    assert_eq!(a.project.notes.len(), 1);
++    assert!(!a.live.down(59));
++}
++#[test]
++fn review_pre_arm_fifo() {
++    let (mut a, _) = setup();
++    let t = Instant::now();
++    a.packet((t, [144, 60, 77]));
++    a.record(t);
++    let d = a.live.take.as_ref().unwrap().downbeat;
++    a.packet((d, [144, 60, 88]));
++    a.packet((d + Duration::from_millis(100), [128, 60, 0]));
++    assert!(a.live.down(60));
++    a.packet((d + Duration::from_millis(500), [128, 60, 0]));
++    a.finish(d + Duration::from_secs(1));
++    assert_eq!(a.project.notes.len(), 1);
++    assert_eq!(a.project.notes[0].duration, 1.);
++}
++#[test]
++fn review_rewind() {
++    let (mut a, c) = setup();
++    let log = output(&mut a);
++    a.playhead = 64.;
++    a.project.notes.push(MidiNote::new(60, 64., 2.));
++    a.toggle_playback();
++    a.play_start_time = Some(Instant::now() - Duration::from_millis(100));
++    frame(&mut a, &c, vec![], false, false);
++    assert_eq!(log.borrow().len(), 1);
++    click(&mut a, &c, "|<");
++    println!("after rewind beat {} {:?}", a.playhead, log.borrow());
++    assert_eq!(log.borrow().last(), Some(&[128, 60, 0]));
++}
++#[test]
++fn review_esc_undo_redo_json() {
++    let (mut a, c) = setup();
++    let log = output(&mut a);
++    a.live.enabled = true;
++    a.project.notes.push(MidiNote::new(63, 0., 3.));
++    let before = serde_json::to_vec(&a.project).unwrap();
++    let t = Instant::now() - Duration::from_secs(3);
++    a.record(t);
++    frame(
++        &mut a,
++        &c,
++        vec![
++            key(Key::E, true),
++            key(Key::ArrowRight, true),
++            key(Key::Delete, true),
++        ],
++        false,
++        false,
++    );
++    assert!(a.live.down(63) && a.playhead < 3. && a.project.notes.len() == 1);
++    frame(&mut a, &c, vec![key(Key::Escape, true)], false, false);
++    assert!(a.modified && a.live.take.is_none() && !a.live.down(63));
++    assert_eq!(log.borrow().last(), Some(&[128, 63, 0]));
++    let after = serde_json::to_vec(&a.project).unwrap();
++    assert_eq!(a.project.notes.len(), 2);
++    a.undo();
++    assert_eq!(before, serde_json::to_vec(&a.project).unwrap());
++    a.redo();
++    let dir = TestDir::new("interrupted.json");
++    let p = dir.0.join("interrupted.json");
++    a.save_to_path(p.clone(), true);
++    let (mut b, _) = setup();
++    b.load_from_path(p);
++    assert_eq!(after, serde_json::to_vec(&b.project).unwrap());
++}
++
++#[test]
++fn boundary_deadlines_and_late_frames() {
++    let (mut a, c) = setup();
++    let log = output(&mut a);
++    a.project.notes = vec![
++        MidiNote::new(48, 0., 0.25),
++        MidiNote::new(48, 0.25, 0.125),
++        MidiNote::new(50, 0.5, 0.125),
++        MidiNote::new(52, 1., 0.25),
++    ];
++    a.project.tempo_changes.push(TempoChange {
++        beat: 0.75,
++        bpm: 60,
++    });
++    a.record(Instant::now());
++    let d = a.live.take.as_ref().unwrap().downbeat;
++    a.advance_take(d, &c);
++    a.update_playback(d);
++    assert_eq!(log.borrow().as_slice(), &[[144, 48, 100]]);
++    assert_eq!(a.next_boundary(), Some(Duration::from_millis(125)));
++    a.update_playback(d + Duration::from_millis(125));
++    assert_eq!(
++        log.borrow().as_slice(),
++        &[[144, 48, 100], [128, 48, 0], [144, 48, 100]]
++    );
++    assert_eq!(a.next_boundary(), Some(Duration::from_micros(62500)));
++    a.update_playback(d + Duration::from_millis(375));
++    assert_eq!(log.borrow().len(), 4); // expired 50 is not replayed
++    assert_eq!(a.next_boundary(), Some(Duration::from_millis(250)));
++    a.update_playback(d + Duration::from_millis(625));
++    assert_eq!(log.borrow().last(), Some(&[144, 52, 100]));
++    a.finish(d + Duration::from_millis(650));
++    assert_eq!(log.borrow().last(), Some(&[128, 52, 0]));
++}
++
++#[test]
++fn menu_and_keyboard_seek_preserve_live_gate() {
++    let (mut a, c) = setup();
++    let log = output(&mut a);
++    a.project.notes.push(MidiNote::new(60, 8., 8.));
++    a.playhead = 8.;
++    a.toggle_playback();
++    a.update_playback(a.play_start_time.unwrap());
++    a.press(Computer(Key::A), 60, 99, Instant::now());
++    click(&mut a, &c, "transport");
++    click(&mut a, &c, "rewind");
++    assert!(a.playhead < 1. && a.triggered_notes.is_empty() && a.live.timed.is_empty());
++    assert_eq!(log.borrow().len(), 1);
++    a.release(Computer(Key::A), None, Instant::now());
++    assert_eq!(log.borrow().last(), Some(&[128, 60, 0]));
++    for keycode in [Key::Enter, Key::ArrowLeft] {
++        a.seek(8.);
++        a.update_playback(a.play_start_time.unwrap());
++        assert_eq!(log.borrow().last(), Some(&[144, 60, 100]));
++        frame(&mut a, &c, vec![key(keycode, true)], false, false);
++        assert_eq!(log.borrow().last(), Some(&[128, 60, 0]));
++    }
++}
++
++#[test]
++fn exact_score_and_standard_midi_projection() {
++    let (mut a, _) = setup();
++    a.scale_root = 9;
++    a.scale_type = 2;
++    a.project.name = "Étude 1".into();
++    a.project.notes.push(MidiNote::new(61, 0.123456, 0.789123));
++    a.project.time_signature_num = 3;
++    a.project.time_sig_changes.push(TimeSigChange {
++        beat: 3.,
++        num: 6,
++        den: 8,
++    });
++    a.project.key_sig_changes.push(KeySigChange {
++        beat: 4.,
++        accidentals: -2,
++    });
++    a.project.tempo_changes = vec![
++        TempoChange { beat: 1., bpm: 90 },
++        TempoChange { beat: 2., bpm: 92 },
++    ];
++    a.project.hairpins.push(Hairpin {
++        start_beat: 0.,
++        end_beat: 3.,
++        crescendo: true,
++    });
++    a.project.dynamic_marks.push(DynamicMark {
++        beat: 1.,
++        marking: "ff".into(),
++    });
++    let dir = TestDir::new("exact");
++    for ext in ["mid", "midi", "json"] {
++        let path = dir.0.join(format!("score.{ext}"));
++        a.modified = true;
++        a.save_to_path(path.clone(), false);
++        assert!(!a.modified && a.file_error.is_none());
++        a.modified = true;
++        a.save_project();
++        assert!(!a.modified && a.file_error.is_none());
++        let (mut b, _) = setup();
++        b.load_from_path(path);
++        assert_eq!(b.project, a.project);
++        assert_eq!((b.scale_root, b.scale_type), (9, 2));
++    }
++    let bytes = a.export_midi().unwrap();
++    let mut smf = midly::Smf::parse(&bytes).unwrap();
++    smf.tracks[0].retain(|e| {
++        !matches!(
++            e.kind,
++            midly::TrackEventKind::Meta(midly::MetaMessage::SequencerSpecific(_))
++        )
++    });
++    let mut standard = vec![];
++    smf.write(&mut standard).unwrap();
++    let (p, root, scale) = SlowMidiApp::decode(&standard).unwrap();
++    assert_eq!((root, scale), (9, 2));
++    assert_eq!(p.time_signature_num, 3);
++    assert_eq!(p.time_sig_changes, a.project.time_sig_changes);
++    assert_eq!(p.key_sig_changes, a.project.key_sig_changes);
++    assert_eq!(p.tempo_changes, a.project.tempo_changes);
++    assert_eq!(p.notes[0].pitch, 61);
++    assert!((p.notes[0].start - 0.123456).abs() < 1. / 480.);
++}
++
++#[test]
++fn foreign_edits_survive_save_on_close() {
++    let (mut a, _) = setup();
++    a.project.notes.push(MidiNote::new(60, 0., 1.));
++    let bytes = a.export_midi().unwrap();
++    let mut smf = midly::Smf::parse(&bytes).unwrap();
++    for event in &mut smf.tracks[0] {
++        if let midly::TrackEventKind::Midi {
++            message: midly::MidiMessage::NoteOn { vel, .. },
++            ..
++        } = &mut event.kind
++        {
++            *vel = 33.into();
++        }
++    }
++    let mut foreign = vec![];
++    smf.write(&mut foreign).unwrap();
++    assert_eq!(
++        SlowMidiApp::decode(&foreign).unwrap().0.notes[0].velocity,
++        33
++    );
++    let mut extended = serde_json::to_value(&a.project).unwrap();
++    extended["notes"][0]["articulation"] = "tenuto".into();
++    let dir = TestDir::new("foreign");
++    for (name, data) in [
++        ("foreign.mid", foreign),
++        ("extended.json", serde_json::to_vec(&extended).unwrap()),
++    ] {
++        let path = dir.0.join(name);
++        std::fs::write(&path, &data).unwrap();
++        let (mut b, _) = setup();
++        b.load_from_path(path.clone());
++        assert!(b.file_error.is_none());
++        b.project.notes.push(MidiNote::new(70, 2., 1.));
++        b.modified = true;
++        b.request(PendingAction::Close);
++        b.save_project();
++        assert!(
++            b.modified
++                && !b.close_confirmed
++                && b.file_error.is_some()
++                && b.pending_action.is_none()
++        );
++        assert_eq!(std::fs::read(&path).unwrap(), data);
++        b.cancel_dialog();
++        b.save_to_path(dir.0.join(format!("{name}.copy.json")), false);
++        assert!(!b.modified && b.file_error.is_none());
++    }
++}
++
++#[test]
++fn unsupported_meter_does_not_overwrite_or_close() {
++    let dir = TestDir::new("meter");
++    let path = dir.0.join("original.mid");
++    let (mut a, _) = setup();
++    a.save_to_path(path.clone(), false);
++    let original = std::fs::read(&path).unwrap();
++    a.project.time_signature_den = 3;
++    a.modified = true;
++    a.request(PendingAction::Close);
++    a.save_project();
++    assert!(a.modified && !a.close_confirmed && a.file_error.is_some());
++    assert_eq!(std::fs::read(path).unwrap(), original);
++    a.cancel_dialog();
++    a.save_to_path(dir.0.join("meter.json"), false);
++    assert!(!a.modified && a.file_error.is_none());
++}
++
++struct TestDir(PathBuf);
++impl TestDir {
++    fn new(name: &str) -> Self {
++        let path = std::env::temp_dir().join(format!("slowmidi-{}-{name}", std::process::id()));
++        std::fs::create_dir(&path).unwrap();
++        Self(path)
++    }
++}
++impl Drop for TestDir {
++    fn drop(&mut self) {
++        let _ = std::fs::remove_dir_all(&self.0);
++    }
++}
++
++#[test]
++fn modified_shortcuts_during_recording_and_text_entry() {
++    let (mut a, c) = setup();
++    a.live.enabled = true;
++    a.project.notes.push(MidiNote::new(60, 0., 1.));
++    let command = |k| {
++        let mut e = key(k, true);
++        if let Event::Key { modifiers, .. } = &mut e {
++            *modifiers = Modifiers::COMMAND;
++        }
++        e
++    };
++    a.record(Instant::now());
++    frame(
++        &mut a,
++        &c,
++        vec![command(Key::Space), command(Key::A)],
++        false,
++        false,
++    );
++    assert!(a.live.take.is_some() && !a.live.down(60) && a.selected_notes.is_empty());
++    a.finish(Instant::now());
++    let mut text = String::from("tempo");
++    for events in [vec![], vec![command(Key::A)]] {
++        let _ = c.run(
++            egui::RawInput {
++                events,
++                modifiers: Modifiers::COMMAND,
++                ..Default::default()
++            },
++            |ctx| {
++                egui::TopBottomPanel::top("field").show(ctx, |ui| {
++                    ui.text_edit_singleline(&mut text).request_focus();
++                });
++                a.draw(ctx, false);
++            },
++        );
++    }
++    assert!(a.selected_notes.is_empty() && !a.live.down(60));
++}
++
++fn active_keyboard_take() -> (SlowMidiApp, Context) {
++    let (mut app, ctx) = setup();
++    app.live.enabled = true;
++    app.record(Instant::now() - Duration::from_secs(3));
++    (app, ctx)
++}
++
++#[test]
++fn regression_focus_retains_only_earlier_keys() {
++    let (mut app, ctx) = active_keyboard_take();
++    let log = output(&mut app);
++    frame(
++        &mut app,
++        &ctx,
++        vec![
++            key(Key::A, true),
++            key(Key::A, false),
++            Event::WindowFocused(false),
++            key(Key::S, true),
++        ],
++        false,
++        false,
++    );
++    assert!(app.modified && app.live.take.is_none());
++    assert_eq!(app.project.notes.len(), 1);
++    assert_eq!(app.project.notes[0].pitch, 60);
++    assert!(log.borrow().is_empty());
++    app.undo();
++    assert!(app.project.notes.is_empty());
++}
++
++#[test]
++fn regression_last_tap_prevents_clean_close() {
++    for quit in [false, true] {
++        let (mut app, ctx) = active_keyboard_take();
++        let result = frame(
++            &mut app,
++            &ctx,
++            vec![key(Key::A, true), key(Key::A, false)],
++            quit,
++            !quit,
++        );
++        assert!(app.modified && !app.close_confirmed);
++        assert!(matches!(app.pending_action, Some(PendingAction::Close)));
++        assert_eq!(app.project.notes.len(), 1);
++        if !quit {
++            assert!(result.viewport_output[&ViewportId::ROOT]
++                .commands
++                .iter()
++                .any(|cmd| matches!(cmd, ViewportCommand::CancelClose)));
++        }
++    }
++}
++
++#[test]
++fn regression_stop_splits_key_batch() {
++    for stop in [Key::Escape, Key::Space] {
++        let (mut app, ctx) = active_keyboard_take();
++        frame(
++            &mut app,
++            &ctx,
++            vec![key(Key::A, true), key(stop, true), key(Key::S, true)],
++            false,
++            false,
++        );
++        assert!(app.live.take.is_none() && !app.playing);
++        assert_eq!(app.project.notes.len(), 1);
++        assert_eq!(app.project.notes[0].pitch, 60);
++        assert!(!app.live.down(60) && !app.live.down(62));
++    }
++}
++
++#[test]
++fn regression_stop_preserves_fifo_and_cc_resets_one_channel() {
++    let (mut app, _) = setup();
++    app.record(Instant::now());
++    let d = app.live.take.as_ref().unwrap().downbeat;
++    app.packet((d, [144, 60, 40]));
++    app.packet((d, [145, 60, 41]));
++    app.finish(d + Duration::from_millis(250));
++    app.packet((d + Duration::from_millis(300), [177, 123, 0]));
++    app.record(d + Duration::from_secs(1));
++    let b = app.live.take.as_ref().unwrap().downbeat;
++    app.packet((b, [144, 60, 70]));
++    app.packet((b, [145, 60, 71]));
++    app.packet((b + Duration::from_millis(50), [144, 60, 0]));
++    app.packet((b + Duration::from_millis(250), [129, 60, 0]));
++    assert!(app.live.down(60));
++    app.packet((b + Duration::from_millis(500), [128, 60, 0]));
++    assert!(!app.live.down(60));
++    app.finish(b + Duration::from_secs(1));
++    for (velocity, duration) in [(70, 1.), (71, 0.5)] {
++        assert_eq!(
++            app.project
++                .notes
++                .iter()
++                .find(|n| n.velocity == velocity)
++                .unwrap()
++                .duration,
++            duration
++        );
++    }
++}
++
++#[test]
++fn regression_capacity_gap_between_admitted_strikes() {
++    let (mut app, _) = setup();
++    let t = Instant::now();
++    for p in 0..synth::LIMIT as u8 {
++        app.packet((t, [144, p, 100]));
++    }
++    app.packet((t, [144, 1, 25])); // rejected between two accepted strikes
++    app.packet((t, [128, 0, 0]));
++    app.packet((t, [144, 1, 75]));
++    for _ in 0..2 {
++        app.packet((t, [128, 1, 0]));
++        assert!(app.live.down(1));
++    }
++    app.packet((t, [128, 1, 0]));
++    assert!(!app.live.down(1));
++}
++
++#[test]
++fn regression_two_editors_and_save_as_recovery() {
++    let dir = TestDir::new("two-editors");
++    for ext in ["mid", "json"] {
++        let path = dir.0.join(format!("song.{ext}"));
++        let (mut writer, _) = setup();
++        let (mut stale, _) = setup();
++        writer.save_to_path(path.clone(), false);
++        stale.load_from_path(path.clone());
++        for p in [72, 73] {
++            writer.project.notes.push(MidiNote::new(p, 0., 1.));
++            writer.modified = true;
++            writer.save_project();
++            assert!(!writer.modified && writer.file_error.is_none());
++        }
++        let latest = std::fs::read(&path).unwrap();
++        stale.project.notes.push(MidiNote::new(55, 0., 1.));
++        stale.modified = true;
++        stale.request(PendingAction::Close);
++        stale.save_project();
++        assert!(stale.modified && !stale.close_confirmed && stale.pending_action.is_none());
++        assert!(stale.file_error.is_some());
++        assert_eq!(std::fs::read(&path).unwrap(), latest);
++        stale.cancel_dialog();
++        let copy = dir.0.join(format!("mine.{ext}"));
++        stale.save_to_path(copy.clone(), false);
++        assert!(!stale.modified);
++        assert_eq!(
++            SlowMidiApp::decode(&std::fs::read(copy).unwrap())
++                .unwrap()
++                .0,
++            stale.project
++        );
++    }
++}
++
++#[test]
++fn regression_overwrite_confirmation_checks_version() {
++    let dir = TestDir::new("overwrite-version");
++    let path = dir.0.join("existing.json");
++    std::fs::write(&path, b"old").unwrap();
++    let (mut app, _) = setup();
++    app.modified = true;
++    app.save_to_path(path.clone(), false);
++    assert!(app.overwrite.is_some());
++    std::fs::write(&path, b"changed").unwrap();
++    app.save_to_path(path.clone(), true);
++    assert!(app.modified && app.file_error.is_some());
++    assert_eq!(std::fs::read(&path).unwrap(), b"changed");
++    app.cancel_dialog();
++    app.save_to_path(path.clone(), false);
++    app.save_to_path(path.clone(), true);
++    assert!(!app.modified && app.file_error.is_none());
++    std::fs::remove_file(&path).unwrap();
++    app.modified = true;
++    app.save_project();
++    assert!(!path.exists() && app.modified && app.file_error.is_some());
++}
++
++#[test]
++fn regression_late_loop_from_offset_with_tempo_change() {
++    let (mut app, _) = setup();
++    let log = output(&mut app);
++    app.project
++        .tempo_changes
++        .push(TempoChange { beat: 2., bpm: 60 });
++    app.project.notes = vec![MidiNote::new(60, 0., 0.5), MidiNote::new(65, 1., 0.25)];
++    app.seek(3.);
++    app.toggle_playback();
++    let start = app.play_start_time.unwrap();
++    // One second to the end, two complete three-second loops and 125 ms.
++    app.update_playback(start + Duration::from_millis(7125));
++    assert_eq!(app.playhead, 0.25);
++    assert_eq!(log.borrow().as_slice(), &[[144, 60, 100]]);
++    assert_eq!(app.next_boundary(), Some(Duration::from_millis(125)));
++    app.update_playback(start + Duration::from_millis(7250));
++    assert_eq!(log.borrow().last(), Some(&[128, 60, 0]));
++}
++
++#[test]
++fn regression_unsorted_json_count_uses_last_effective_tempo() {
++    let (mut app, _) = setup();
++    app.project.tempo_changes = vec![
++        TempoChange { beat: 4., bpm: 160 },
++        TempoChange { beat: 2., bpm: 90 },
++        TempoChange { beat: 2., bpm: 60 },
++    ];
++    app.project = SlowMidiApp::decode(&serde_json::to_vec(&app.project).unwrap())
++        .unwrap()
++        .0;
++    app.seek(3.);
++    let t = Instant::now();
++    app.record(t);
++    assert_eq!(
++        app.live.take.as_ref().unwrap().downbeat - t,
++        Duration::from_secs(4)
++    );
++    assert_eq!(app.seconds_until(5.), 1.375);
++}
++
++#[test]
++fn repair_loop_edges() {
++    for (tempo, nanos) in [
++        (90, 8_000_000_000),
++        (180, 4_000_000_000),
++        (120, 6_000_000_000),
++        (90, 2_666_666_667),
++    ] {
++        let (mut a, _) = setup();
++        let out = output(&mut a);
++        a.project.tempo = tempo;
++        a.project.notes.push(MidiNote::new(60, 0., 0.5));
++        a.toggle_playback();
++        let t = a.play_start_time.unwrap();
++        let boundary = t + Duration::from_nanos(nanos);
++        a.update_playback(t);
++        a.update_playback(boundary - Duration::from_nanos(1));
++        assert!(a.playhead > 3.99 && out.borrow().len() == 2);
++        a.update_playback(boundary);
++        assert!(a.playhead < 0.00001 && out.borrow().len() == 3);
++        a.update_playback(boundary + Duration::from_nanos(1));
++        assert_eq!(out.borrow().len(), 3);
++        if nanos == 2_666_666_667 {
++            // Subsequent boundaries are measured from the same start.
++            for (i, ns) in [5_333_333_333, 8_000_000_000].into_iter().enumerate() {
++                let at = t + Duration::from_nanos(ns);
++                a.update_playback(at - Duration::from_nanos(1));
++                assert!(a.playhead > 3.99);
++                a.update_playback(at);
++                assert!(a.playhead < 0.00001);
++                assert_eq!(out.borrow().len(), 5 + 2 * i);
++            }
++        }
++    }
++}
++
++#[test]
++fn repair_attack_order_and_values() {
++    let (mut a, _) = setup();
++    a.record(Instant::now());
++    let t = a.live.take.as_ref().unwrap().downbeat;
++    for msg in [[144, 67, 35], [145, 60, 90], [144, 60, 80]] {
++        a.packet((t, msg));
++    }
++    a.packet((t + Duration::from_millis(125), [144, 60, 0]));
++    a.packet((t + Duration::from_millis(250), [129, 60, 0]));
++    a.finish(t + Duration::from_millis(500));
++    assert_eq!(
++        a.project.notes,
++        vec![
++            MidiNote {
++                pitch: 67,
++                start: 0.,
++                duration: 1.,
++                velocity: 35
++            },
++            MidiNote {
++                pitch: 60,
++                start: 0.,
++                duration: 0.5,
++                velocity: 90
++            },
++            MidiNote {
++                pitch: 60,
++                start: 0.,
++                duration: 0.25,
++                velocity: 80
++            },
++        ]
++    );
++    let data = a.export_midi().unwrap();
++    assert_eq!(SlowMidiApp::decode(&data).unwrap().0.notes, a.project.notes);
++}
++
++#[test]
++fn repair_escape_during_close() {
++    for quit in [false, true] {
++        let (mut a, c) = active_keyboard_take();
++        let out = frame(
++            &mut a,
++            &c,
++            vec![key(Key::A, true), key(Key::Escape, true), key(Key::S, true)],
++            quit,
++            !quit,
++        );
++        assert!(matches!(a.pending_action, Some(PendingAction::Close)));
++        assert!(a.modified && !a.close_confirmed && a.project.notes.len() == 1);
++        if !quit {
++            assert!(out.viewport_output[&ViewportId::ROOT]
++                .commands
++                .iter()
++                .any(|cmd| matches!(cmd, ViewportCommand::CancelClose)));
++        }
++        frame(&mut a, &c, vec![key(Key::Escape, true)], false, false);
++        assert!(a.pending_action.is_some());
++        frame(
++            &mut a,
++            &c,
++            vec![key(Key::Escape, false), key(Key::Escape, true)],
++            false,
++            false,
++        );
++        assert!(a.pending_action.is_none() && a.modified && !a.close_confirmed);
++    }
++}
++
++#[test]
++fn repair_stop_repeat_and_new_press() {
++    let (mut a, c) = active_keyboard_take();
++    frame(
++        &mut a,
++        &c,
++        vec![key(Key::A, true), key(Key::Space, true)],
++        false,
++        false,
++    );
++    assert!(!a.playing && a.live.take.is_none());
++    frame(&mut a, &c, vec![key(Key::Space, true)], false, false);
++    assert!(!a.playing);
++    frame(
++        &mut a,
++        &c,
++        vec![key(Key::Space, false), key(Key::Space, true)],
++        false,
++        false,
++    );
++    assert!(a.playing);
++}
++
++#[test]
++fn timing_live_tempo_and_loop() {
++    let (mut a, _) = setup();
++    let log = output(&mut a);
++    a.project.notes.push(MidiNote::new(60, 0., 0.5));
++    a.project.notes.push(MidiNote::new(65, 3., 0.5));
++    a.toggle_playback();
++    let t = a.play_start_time.unwrap();
++    let at = |ms| t + Duration::from_millis(ms);
++    a.update_playback(t);
++    a.update_playback(at(1500));
++    assert_eq!(a.playhead, 3.);
++    a.project.tempo = 240;
++    a.update_playback(at(1501));
++    assert!((a.playhead - 3.004).abs() < 0.00001);
++    a.update_playback(at(1625));
++    a.update_playback(at(1750) - Duration::from_nanos(1));
++    assert!(a.playhead > 3.99);
++    a.update_playback(at(1750));
++    a.update_playback(at(1750) + Duration::from_nanos(1));
++    assert_eq!(
++        &*log.borrow(),
++        &[
++            [144, 60, 100],
++            [128, 60, 0],
++            [144, 65, 100],
++            [128, 65, 0],
++            [144, 60, 100]
++        ]
++    );
++}
++
++#[test]
++fn timing_edit_map_then_seek() {
++    let (mut a, _) = setup();
++    a.toggle_playback();
++    let t = a.play_start_time.unwrap();
++    let at = |ms| t + Duration::from_millis(ms);
++    a.update_playback(at(1000));
++    assert_eq!(a.playhead, 2.);
++    a.project
++        .tempo_changes
++        .push(TempoChange { beat: 1., bpm: 60 });
++    a.update_playback(at(1250));
++    assert_eq!(a.playhead, 2.25);
++    a.project.tempo_changes[0].bpm = 180;
++    a.update_playback(at(1500));
++    assert_eq!(a.playhead, 3.);
++    a.project.tempo_changes.clear();
++    a.update_playback(at(1750));
++    assert_eq!(a.playhead, 3.5);
++    a.seek(1.);
++    let origin = a.play_start_time.unwrap();
++    a.project.tempo = 60;
++    a.update_playback(origin + Duration::from_millis(250));
++    assert_eq!(a.playhead, 1.25);
++}
++
++#[test]
++fn timing_count_in_edges() {
++    for bpm in [90u32, 137, 180, 120] {
++        let (mut a, c) = setup();
++        a.project.tempo = bpm;
++        let t = Instant::now();
++        a.record(t);
++        let ns = Duration::from_nanos(1);
++        for n in 1..=4u64 {
++            let edge = t + Duration::from_nanos((n * 60_000_000_000 + bpm as u64 / 2) / bpm as u64);
++            assert!(a.live_status(edge - ns).contains(&format!("count {n} / 4")));
++            if n < 4 {
++                assert!(a
++                    .live_status(edge)
++                    .contains(&format!("count {} / 4", n + 1)));
++            } else {
++                assert_eq!(a.live.take.as_ref().unwrap().downbeat, edge);
++                a.packet((edge - ns, [144, 59, 88]));
++                a.packet((edge, [144, 60, 89]));
++                a.packet((edge + ns, [144, 61, 90]));
++                a.advance_take(edge, &c);
++                assert!(a.playing);
++                a.finish(edge + Duration::from_millis(100));
++                assert_eq!(
++                    a.project.notes.iter().map(|n| n.pitch).collect::<Vec<_>>(),
++                    [60, 61]
++                );
++                assert_eq!(a.project.notes[0].start, 0.);
++                assert!(a.project.notes[1].start > 0.);
++            }
++        }
++    }
++}
++
++#[test]
++fn timing_late_finish_ties() {
++    let (mut a, _) = setup();
++    a.record(Instant::now());
++    let t = a.live.take.as_ref().unwrap().downbeat + Duration::from_millis(250);
++    a.press(Computer(Key::S), 62, 100, t);
++    a.press(Computer(Key::A), 60, 100, t);
++    for (ns, pitch) in [(-1i32, 67), (0, 64), (0, 63), (1, 61)] {
++        let at = match ns {
++            -1 => t - Duration::from_nanos(1),
++            0 => t,
++            _ => t + Duration::from_nanos(1),
++        };
++        a.packet((at, [144, pitch, 80]));
++    }
++    a.release(Computer(Key::A), None, t + Duration::from_millis(125));
++    a.finish(t + Duration::from_millis(250));
++    assert_eq!(
++        a.project.notes.iter().map(|n| n.pitch).collect::<Vec<_>>(),
++        [67, 64, 63, 62, 60, 61]
++    );
++    assert!(a.project.notes.iter().all(|n| n.start == 0.5));
++    assert_eq!(a.project.notes[4].duration, 0.25);
++    assert_eq!(a.project.notes[3].duration, 0.5);
++}
+diff --git a/final/v0.2.4/slowmidi/src/app/score.rs b/v0.2.4/slowmidi/src/app/score.rs
+new file mode 100644
+index 0000000..3a74ac5
+--- /dev/null
++++ b/v0.2.4/slowmidi/src/app/score.rs
+@@ -0,0 +1,305 @@
++use super::*;
++
++// Non-commercial manufacturer ID followed by a versioned application tag.
++const TAG: &[u8] = b"\x7dslowMIDI\x01";
++
++#[derive(Serialize)]
++struct Score<'a> {
++    #[serde(flatten)]
++    project: &'a MidiProject,
++    scale_root: u8,
++    scale_type: usize,
++}
++
++pub(super) fn json(project: &MidiProject, root: u8, scale: usize) -> Result<Vec<u8>, ()> {
++    if (root, scale) == (0, 0) {
++        serde_json::to_vec(project)
++    } else {
++        serde_json::to_vec(&Score {
++            project,
++            scale_root: root,
++            scale_type: scale,
++        })
++    }
++    .map_err(|_| ())
++}
++
++pub(super) fn settings(data: &[u8]) -> Result<(u8, usize), &'static str> {
++    #[derive(Deserialize, Default)]
++    #[serde(default)]
++    struct Settings {
++        scale_root: u8,
++        scale_type: usize,
++    }
++    let s: Settings = serde_json::from_slice(data).map_err(|_| "invalid scale")?;
++    if s.scale_root >= 12 || s.scale_type >= SCALE_TYPES.len() {
++        return Err("invalid scale");
++    }
++    Ok((s.scale_root, s.scale_type))
++}
++
++pub(super) fn embedded(smf: &midly::Smf, data: &[u8]) -> Option<(MidiProject, u8, usize)> {
++    let payload = smf
++        .tracks
++        .iter()
++        .flatten()
++        .find_map(|event| match event.kind {
++            midly::TrackEventKind::Meta(midly::MetaMessage::SequencerSpecific(bytes)) => {
++                bytes.strip_prefix(TAG)
++            }
++            _ => None,
++        })?;
++    // Only our canonical JSON can be embedded, never a nested MIDI stream.
++    if payload.first() != Some(&b'{') {
++        return None;
++    }
++    let (project, root, scale) = SlowMidiApp::decode(payload).ok()?;
++    (midi(&project, root, scale).ok()? == data).then_some((project, root, scale))
++}
++
++// A foreign MIDI file may contain tracks, controllers or channels outside
++// the note model. Preserve the original even if the imported notes look fine.
++pub(super) fn can_rewrite(data: &[u8], is_json: bool) -> bool {
++    if !is_json {
++        return midly::Smf::parse(data)
++            .ok()
++            .and_then(|smf| embedded(&smf, data))
++            .is_some();
++    }
++    let Ok((p, root, scale)) = SlowMidiApp::decode(data) else {
++        return false;
++    };
++    let Ok(original) = serde_json::from_slice::<serde_json::Value>(data) else {
++        return false;
++    };
++    let Ok(mut known) = serde_json::to_value(&p) else {
++        return false;
++    };
++    known["scale_root"] = root.into();
++    known["scale_type"] = scale.into();
++    // Permit legacy files missing optional fields. Unknown fields at any
++    // depth require Save As so a newer project's extensions survive.
++    fn covered(src: &serde_json::Value, dst: &serde_json::Value) -> bool {
++        use serde_json::Value::*;
++        match src {
++            Object(fields) => fields
++                .iter()
++                .all(|(k, v)| dst.get(k).is_some_and(|d| covered(v, d))),
++            Array(items) => items
++                .iter()
++                .enumerate()
++                .all(|(i, v)| dst.get(i).is_some_and(|d| covered(v, d))),
++            _ => true,
++        }
++    }
++    covered(&original, &known)
++}
++
++pub(super) fn midi(project: &MidiProject, root: u8, scale: usize) -> Result<Vec<u8>, ()> {
++    use midly::num::{u28, u4, u7};
++    use midly::{Format, Header, MidiMessage, Smf, Timing, Track, TrackEvent, TrackEventKind};
++
++    let ticks_per_beat: u16 = 480;
++
++    // Create MIDI events from notes
++    let mut events: Vec<(u64, TrackEventKind)> = Vec::new();
++
++    // Never wrap an out-of-range tempo into a different value on export.
++    let tempo = |bpm| {
++        let micros = 60_000_000u32
++            .checked_div(bpm)
++            .filter(|v| *v != 0)
++            .ok_or(())?;
++        let value = midly::num::u24::try_from(micros).ok_or(())?;
++        Ok::<_, ()>(TrackEventKind::Meta(midly::MetaMessage::Tempo(value)))
++    };
++    events.push((0, tempo(project.tempo)?));
++    for tc in &project.tempo_changes {
++        let tick = (tc.beat * ticks_per_beat as f32) as u64;
++        events.push((tick, tempo(tc.bpm)?));
++    }
++
++    let tick = |beat: f32| (beat * ticks_per_beat as f32) as u64;
++    let meter = |num: u8, den: u8| {
++        if num == 0 || !den.is_power_of_two() {
++            return Err(());
++        }
++        Ok(TrackEventKind::Meta(midly::MetaMessage::TimeSignature(
++            num,
++            den.trailing_zeros() as u8,
++            24,
++            8,
++        )))
++    };
++    events.push((
++        0,
++        meter(project.time_signature_num, project.time_signature_den)?,
++    ));
++    for change in &project.time_sig_changes {
++        events.push((tick(change.beat), meter(change.num, change.den)?));
++    }
++    let key = |sf| TrackEventKind::Meta(midly::MetaMessage::KeySignature(sf, scale == 2));
++    if matches!(scale, 1 | 2) {
++        events.push((0, key(key_signature_accidentals(root, scale))));
++    }
++    for change in &project.key_sig_changes {
++        events.push((tick(change.beat), key(change.accidentals)));
++    }
++
++    // Keep an exact score alongside ordinary playable events. Other SMF
++    // readers can skip this sequencer-specific event without losing playback.
++    let mut payload = TAG.to_vec();
++    payload.extend(json(project, root, scale)?);
++    u28::try_from(u32::try_from(payload.len()).map_err(|_| ())?).ok_or(())?;
++    events.push((
++        0,
++        TrackEventKind::Meta(midly::MetaMessage::SequencerSpecific(&payload)),
++    ));
++
++    // Separate overlapping instances of one pitch so even nested
++    // releases survive a round trip. Avoid the GM percussion channel.
++    let mut free_at = [[0u64; 16]; 128];
++    let mut notes: Vec<_> = project.notes.iter().collect();
++    notes.sort_by(|a, b| a.start.total_cmp(&b.start));
++    for note in notes {
++        if note.pitch > 127
++            || !(1..=127).contains(&note.velocity)
++            || note.duration <= 0.
++            || note.start < 0.
++        {
++            return Err(());
++        }
++        let start_tick = (note.start * ticks_per_beat as f32) as u64;
++        let end_tick = (((note.start + note.duration) * ticks_per_beat as f32) as u64)
++            .max(start_tick.saturating_add(1));
++        let slots = &mut free_at[note.pitch as usize];
++        let slot = (0..16)
++            .find(|&i| i != 9 && slots[i] <= start_tick)
++            .ok_or(())?;
++        slots[slot] = end_tick;
++        let channel = u4::new(slot as u8);
++        let key = u7::new(note.pitch);
++        let vel = u7::new(note.velocity);
++
++        // Note on
++        events.push((
++            start_tick,
++            TrackEventKind::Midi {
++                channel,
++                message: MidiMessage::NoteOn { key, vel },
++            },
++        ));
++
++        // Note off
++        events.push((
++            end_tick,
++            TrackEventKind::Midi {
++                channel,
++                message: MidiMessage::NoteOff {
++                    key,
++                    vel: u7::new(0),
++                },
++            },
++        ));
++    }
++
++    // Sort by time
++    events.sort_by_key(|(time, _)| *time);
++
++    // Convert to delta times
++    let mut track: Track = Vec::new();
++    let mut last_time = 0u64;
++    for (time, kind) in events {
++        let delta = u32::try_from(time - last_time).map_err(|_| ())?;
++        track.push(TrackEvent {
++            delta: u28::try_from(delta).ok_or(())?,
++            kind,
++        });
++        last_time = time;
++    }
++
++    // Add end of track
++    track.push(TrackEvent {
++        delta: u28::new(0),
++        kind: TrackEventKind::Meta(midly::MetaMessage::EndOfTrack),
++    });
++
++    let smf = Smf {
++        header: Header {
++            format: Format::SingleTrack,
++            timing: Timing::Metrical(midly::num::u15::new(ticks_per_beat)),
++        },
++        tracks: vec![track],
++    };
++
++    let mut buffer = Vec::new();
++    smf.write(&mut buffer).map_err(|_| ())?;
++    Ok(buffer)
++}
++
++// Hold an advisory lock across the path recheck and atomic replacement.
++// Editors that ignore locks can still race the final rename.
++pub(super) fn replace_unchanged(
++    path: &std::path::Path,
++    original: &[u8],
++    data: &[u8],
++    current: bool,
++    json: bool,
++) -> std::io::Result<()> {
++    use std::io::Error;
++    if current && !can_rewrite(original, json) {
++        return Err(Error::other(
++            "cannot safely replace this source · use Save As with a new name",
++        ));
++    }
++    let file = std::fs::File::open(path)?;
++    replace_opened(path, original, data, file)
++}
++
++fn replace_opened(
++    path: &std::path::Path,
++    original: &[u8],
++    data: &[u8],
++    file: std::fs::File,
++) -> std::io::Result<()> {
++    use std::io::Error;
++    file.try_lock()
++        .map_err(|_| Error::other("file busy · retry or use Save As"))?;
++    if std::fs::read(path)? != original {
++        return Err(Error::other(
++            "file changed on disk · use Save As with a new name",
++        ));
++    }
++    // Atomic replacement changes the inode even for a byte-identical save.
++    // A waiter may have locked the old inode. Only the current inode's lock
++    // excludes other cooperating writers through the rename.
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::MetadataExt;
++        let locked = file.metadata()?;
++        let current = std::fs::metadata(path)?;
++        if (locked.dev(), locked.ino()) != (current.dev(), current.ino()) {
++            return Err(Error::other("file replaced · retry or use Save As"));
++        }
++        slowcore::storage::atomic_write(path, data)
++    }
++    #[cfg(not(unix))]
++    Err(Error::other(
++        "cannot verify file identity · use Save As with a new name",
++    ))
++}
++
++#[cfg(all(test, unix))]
++#[test]
++fn repair_stale_descriptor_after_identical_save() {
++    let path = std::env::temp_dir().join(format!("stale-{}.json", std::process::id()));
++    let original = json(&MidiProject::default(), 0, 0).unwrap();
++    slowcore::storage::atomic_create(&path, &original).unwrap();
++    let stale = std::fs::File::open(&path).unwrap();
++    replace_unchanged(&path, &original, &original, true, true).unwrap();
++    assert!(replace_opened(&path, &original, b"stale", stale).is_err());
++    assert_eq!(std::fs::read(&path).unwrap(), original);
++    replace_unchanged(&path, &original, b"winner", true, true).unwrap();
++    assert_eq!(std::fs::read(&path).unwrap(), b"winner");
++    std::fs::remove_file(path).unwrap();
++}
+diff --git a/final/v0.2.4/slowmidi/src/app/synth.rs b/v0.2.4/slowmidi/src/app/synth.rs
+new file mode 100644
+index 0000000..a8d0955
+--- /dev/null
++++ b/v0.2.4/slowmidi/src/app/synth.rs
+@@ -0,0 +1,471 @@
++// One source for playback, live monitoring, previews and count-in. The UI
++// publishes desired gates, so a burst of input cannot queue unbounded voices
++// or drop a release. Only the audio thread owns oscillator state.
++use super::*;
++use std::sync::{Arc, Mutex};
++
++const RATE: u32 = 44100;
++pub(super) const LIMIT: usize = 32;
++const RAMP: f32 = 1. / 441.; // 10 ms attack and release
++
++#[derive(Clone, Copy)]
++struct Gate {
++    pitch: u8,
++    velocity: u8,
++    samples: Option<u32>,
++    started: bool,
++}
++
++#[derive(Default)]
++struct Control {
++    gates: Vec<Gate>,
++    stop: bool,
++    count: Option<u32>,
++    running: bool,
++}
++
++#[derive(Default)]
++pub(super) struct Synth(Arc<Mutex<Control>>);
++
++impl Synth {
++    pub fn note(&self, pitch: u8, velocity: u8, seconds: Option<f32>) {
++        let mut c = self.0.lock().unwrap();
++        if c.gates.len() == LIMIT {
++            let Some(i) = c.gates.iter().position(|g| g.samples.is_some()) else {
++                return;
++            };
++            c.gates.remove(i);
++        }
++        c.gates.push(Gate {
++            pitch,
++            velocity,
++            started: false,
++            samples: seconds.map(|s| (s * RATE as f32) as u32),
++        });
++    }
++    pub fn release(&self, pitch: u8) {
++        self.0.lock().unwrap().gates.retain_mut(|g| {
++            if g.samples.is_some() || g.pitch != pitch {
++                return true;
++            }
++            if g.started {
++                return false;
++            }
++            // On and off can arrive in one UI frame. Sound a short tapered
++            // tap instead of erasing the attack before the first audio block.
++            g.samples = Some(441);
++            true
++        });
++    }
++    pub fn stop_timed(&self) {
++        let mut c = self.0.lock().unwrap();
++        c.stop = true;
++        c.count = None;
++        c.gates.retain(|g| g.samples.is_none());
++    }
++    pub fn count(&self, bpm: u32) {
++        self.0.lock().unwrap().count = Some(bpm);
++    }
++    pub fn start(&self, handle: &OutputStreamHandle) {
++        let mut c = self.0.lock().unwrap();
++        if c.running {
++            return;
++        }
++        c.running = true;
++        drop(c);
++        if handle.play_raw(Mixer::new(self)).is_err() {
++            self.0.lock().unwrap().running = false;
++        }
++    }
++}
++
++struct Voice {
++    gate: Gate,
++    phase: f32,
++    step: f32,
++    level: f32,
++}
++
++struct Mixer {
++    control: Arc<Mutex<Control>>,
++    voices: Vec<Voice>,
++    count: Option<(u64, u64)>,
++    cancel_count: bool,
++    index: usize,
++}
++
++impl Mixer {
++    fn new(synth: &Synth) -> Self {
++        Self {
++            control: synth.0.clone(),
++            voices: Vec::with_capacity(LIMIT),
++            count: None,
++            cancel_count: false,
++            index: 0,
++        }
++    }
++
++    fn sync(&mut self) -> bool {
++        // On contention continue the current waveform and retry next block.
++        let Ok(mut c) = self.control.try_lock() else {
++            return true;
++        };
++        if c.stop {
++            // Let the current short click decay, cancel all later beats.
++            if let Some((frame, period)) = self.count {
++                self.cancel_count = true;
++                if frame % period >= 1600 || frame % period == 0 {
++                    self.count = None;
++                }
++            }
++            for v in &mut self.voices {
++                if v.gate.samples.is_some() {
++                    v.gate.samples = Some(0);
++                }
++            }
++            c.stop = false;
++        }
++        if let Some(bpm) = c.count.take() {
++            self.cancel_count = false;
++            self.count = Some((0, (RATE as u64 * 60 / bpm as u64).max(1)));
++        }
++        for v in &mut self.voices {
++            if v.gate.samples.is_none()
++                && !c
++                    .gates
++                    .iter()
++                    // A fresh gate of the same pitch is a new attack. Fade the
++                    // previous oscillator even if no sync saw the intervening off.
++                    .any(|g| g.started && g.samples.is_none() && g.pitch == v.gate.pitch)
++            {
++                v.gate.samples = Some(0);
++            }
++        }
++        let mut fading = self
++            .voices
++            .iter()
++            .filter(|v| v.gate.samples == Some(0))
++            .count();
++        for gate in &mut c.gates {
++            if gate.samples.is_none()
++                && self
++                    .voices
++                    .iter()
++                    .any(|v| v.gate.samples.is_none() && v.gate.pitch == gate.pitch)
++            {
++                gate.started = true;
++                continue;
++            }
++            if self.voices.len() == LIMIT {
++                // Fade a timed voice to make room. Pending live gates retry
++                // next block. Excess timed notes are dropped, never detached.
++                if gate.samples.is_none() {
++                    if fading > 0 {
++                        fading -= 1;
++                        continue;
++                    }
++                    if let Some(v) = self
++                        .voices
++                        .iter_mut()
++                        .find(|v| matches!(v.gate.samples, Some(1..)))
++                    {
++                        v.gate.samples = Some(0);
++                    }
++                }
++                continue;
++            }
++            gate.started = true;
++            self.voices.push(Voice {
++                gate: *gate,
++                phase: 0.,
++                level: 0.,
++                step: midi_to_freq(gate.pitch) * std::f32::consts::TAU / RATE as f32,
++            });
++        }
++        c.gates.retain(|g| g.samples.is_none());
++        c.running = !self.voices.is_empty() || self.count.is_some();
++        c.running
++    }
++}
++
++impl Source for Mixer {
++    fn current_frame_len(&self) -> Option<usize> {
++        None
++    }
++    fn channels(&self) -> u16 {
++        1
++    }
++    fn sample_rate(&self) -> u32 {
++        RATE
++    }
++    fn total_duration(&self) -> Option<Duration> {
++        None
++    }
++}
++
++impl Iterator for Mixer {
++    type Item = f32;
++    fn next(&mut self) -> Option<f32> {
++        if self.index == 0 && !self.sync() {
++            return None;
++        }
++        self.index = (self.index + 1) % 64;
++        let mut sum = 0.;
++        let mut power = 0.;
++        self.voices.retain_mut(|v| {
++            if v.gate.samples == Some(0) {
++                v.level = (v.level - RAMP).max(0.);
++                if v.level == 0. {
++                    return false;
++                }
++            } else {
++                v.level = (v.level + RAMP).min(1.);
++                if let Some(n) = &mut v.gate.samples {
++                    *n -= 1;
++                }
++            }
++            sum += v.phase.sin() * v.level * v.gate.velocity as f32 / 100.;
++            power += v.level * v.level;
++            v.phase += v.step;
++            if v.phase >= std::f32::consts::TAU {
++                v.phase -= std::f32::consts::TAU;
++            }
++            true
++        });
++        // Equal-power normalization follows the envelopes, not a discrete
++        // voice count. Preserve velocity dynamics and leave peak headroom.
++        sum *= 0.33 / power.max(1.).sqrt();
++        if let Some((frame, period)) = self.count {
++            let pos = frame % period;
++            if pos < 1600 {
++                let freq = if frame < period { 1320.0 } else { 880.0 };
++                sum += (pos as f32 * freq * std::f32::consts::TAU / RATE as f32).sin()
++                    * 0.18
++                    * (1.0 - pos as f32 / 1600.0);
++            }
++            self.count = (frame + 1 < period * 4
++                && (!self.cancel_count || pos + 1 < 1600.min(period)))
++            .then_some((frame + 1, period));
++        }
++        // A solo voice, even at velocity 127, stays in the linear region.
++        // The knee meets it with unit slope and approaches +/-0.60.
++        Some(if sum.abs() <= 0.45 {
++            sum
++        } else {
++            sum.signum() * (0.45 + 0.15 * ((sum.abs() - 0.45) / 0.15).tanh())
++        })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    fn levels(data: &[f32]) -> (f32, f32) {
++        let peak = data.iter().map(|x| x.abs()).fold(0., f32::max);
++        let rms = (data.iter().map(|x| x * x).sum::<f32>() / data.len() as f32).sqrt();
++        assert!(peak <= 0.6 && rms.is_finite());
++        (peak, rms)
++    }
++    #[test]
++    fn summed_levels_and_release() {
++        for velocity in [1, 64, 100, 127] {
++            for size in [1, 3, 5, 6, 16, LIMIT] {
++                let synth = Synth::default();
++                let pitches = [48, 55, 60, 64, 67, 72]
++                    .into_iter()
++                    .chain(73..110)
++                    .take(size);
++                for p in pitches.clone() {
++                    synth.note(p, velocity, None);
++                }
++                let mut m = Mixer::new(&synth);
++                let data: Vec<_> = m.by_ref().take(44100).collect();
++                let (peak, rms) = levels(&data);
++                println!("n={size} v={velocity} peak={peak:.4} rms={rms:.4}");
++                if velocity == 100 {
++                    assert!((0.18..0.26).contains(&rms));
++                }
++                if velocity == 127 {
++                    assert!((0.20..0.31).contains(&rms));
++                }
++                for p in pitches {
++                    synth.release(p);
++                }
++                let tail: Vec<_> = m.take(1024).collect();
++                assert!(tail.len() < 600 && tail.last() == Some(&0.));
++                levels(&tail);
++            }
++        }
++    }
++    #[test]
++    fn gain_transitions_and_bursts() {
++        let synth = Synth::default();
++        let mut m = Mixer::new(&synth);
++        synth.note(48, 100, None);
++        let mut data = Vec::new();
++        for n in [1, 5, 6, 5, 1] {
++            for (i, p) in [55, 60, 64, 67, 72].into_iter().enumerate() {
++                synth.release(p);
++                if i + 1 < n {
++                    synth.note(p, 100, None);
++                }
++            }
++            data.extend(m.by_ref().take(8820));
++            let (peak, rms) = levels(&data[data.len() - 8820..]);
++            println!("transition n={n} peak={peak:.4} rms={rms:.4}");
++            assert!((0.18..0.26).contains(&rms));
++        }
++        let step = data
++            .windows(2)
++            .map(|s| (s[0] - s[1]).abs())
++            .fold(0., f32::max);
++        println!("max adjacent delta {step:.5}");
++        assert!(step < 0.06);
++        for _ in 0..100 {
++            for p in 0..128 {
++                synth.note(p, 127, Some(0.1));
++            }
++            levels(&m.by_ref().take(128).collect::<Vec<_>>());
++            assert!(m.voices.len() <= LIMIT);
++        }
++        synth.release(48);
++        synth.stop_timed();
++        assert!(m.take(1024).count() < 600);
++    }
++    #[test]
++    fn four_clicks_and_cancel() {
++        let s = Synth::default();
++        s.count(120);
++        let mut m = Mixer::new(&s);
++        for _ in 0..4 {
++            let beat: Vec<_> = m.by_ref().take(22050).collect();
++            assert_eq!(beat.len(), 22050);
++            assert!(levels(&beat[..1600]).0 > 0.1);
++            assert_eq!(levels(&beat[1600..]).0, 0.);
++        }
++        assert!(m.take(128).all(|x| x == 0.));
++        s.count(60);
++        let mut m = Mixer::new(&s);
++        assert_eq!(m.by_ref().take(4410).count(), 4410);
++        s.stop_timed();
++        assert!(m.count() < 64);
++    }
++
++    #[test]
++    fn simulated_inputs_through_rodio_stereo_mix() {
++        for n in [1, 5, 6, 16, 32] {
++            let mut a = SlowMidiApp::initial(std::env::temp_dir());
++            let now = Instant::now();
++            for (i, &key) in live::KEYS.iter().take(n).enumerate() {
++                a.press(live::Origin::Computer(key), 60 + i as u8, 100, now);
++            }
++            for i in 16..n {
++                a.packet((now, [0x90, 60 + i as u8, 127]));
++            }
++            let (ctrl, mut output) = rodio::dynamic_mixer::mixer::<f32>(2, 48000);
++            ctrl.add(Mixer::new(&a.live.synth));
++            let stereo: Vec<_> = output.by_ref().take(48000).collect();
++            assert_eq!(stereo.len(), 48000);
++            assert!(stereo.chunks_exact(2).all(|s| s[0] == s[1]));
++            let (peak, rms) = levels(&stereo);
++            println!("stereo n={n} peak={peak:.4} rms={rms:.4}");
++            assert!((0.18..0.30).contains(&rms));
++            a.live.synth.count(120);
++            for p in 40..72 {
++                a.play_note(p, 0.5);
++            }
++            let overlap: Vec<_> = output.by_ref().take(4800).collect();
++            let (peak, rms) = levels(&overlap);
++            println!("overlap n={n} peak={peak:.4} rms={rms:.4}");
++            a.finish(now);
++            a.expire(now, true);
++            let tail: Vec<_> = output.take(4800).collect();
++            levels(&tail);
++            assert!(tail.len() < 2000);
++        }
++    }
++    #[test]
++    fn held_across_tempo_change_and_voice_pressure() {
++        let mut a = SlowMidiApp::initial(std::env::temp_dir());
++        a.project
++            .tempo_changes
++            .push(TempoChange { beat: 1., bpm: 60 });
++        a.timed_note(40, 100, 10., None);
++        let mut m = Mixer::new(&a.live.synth);
++        m.next();
++        assert_eq!(m.voices[0].gate.samples, Some(418949));
++        for p in 41..72 {
++            a.play_note(p, 1.);
++        }
++        m.by_ref().take(1000).for_each(drop);
++        assert_eq!(m.voices.len(), LIMIT);
++        a.live.synth.note(90, 127, None);
++        m.by_ref().take(1000).for_each(drop);
++        assert_eq!(m.voices.len(), LIMIT);
++        assert!(m.voices.iter().any(|v| v.gate.pitch == 90));
++        a.live.synth.stop_timed();
++        a.live.synth.release(90);
++        assert!(m.take(1024).count() < 600);
++    }
++
++    #[test]
++    fn short_tap_and_linear_solo() {
++        let s = Synth::default();
++        s.note(69, 127, None);
++        s.release(69);
++        let tap: Vec<_> = Mixer::new(&s).take(1024).collect();
++        assert!(tap.len() < 1024 && tap.last() == Some(&0.));
++        assert!(levels(&tap).0 > 0.39);
++        s.note(69, 127, None);
++        let mut m = Mixer::new(&s);
++        for i in 0..4410 {
++            let sample = m.next().unwrap();
++            let reference = (i as f32 * std::f32::consts::TAU * 440. / 44100.).sin() * 0.33 * 1.27;
++            if i >= 441 {
++                assert!((sample - reference).abs() < 0.0002);
++            }
++        }
++    }
++}
++#[cfg(test)]
++#[test]
++fn review_restrike() {
++    let s = Synth::default();
++    s.note(60, 1, None);
++    let mut m = Mixer::new(&s);
++    let _ = m.by_ref().take(1024).count();
++    s.release(60);
++    s.note(60, 127, None);
++    let peak = m.by_ref().take(4410).map(f32::abs).fold(0., f32::max);
++    println!("1 to 127 reattack peak {peak}");
++    assert!(peak > 0.4);
++}
++#[cfg(test)]
++#[test]
++fn review_peak() {
++    let s = Synth::default();
++    let mut m = Mixer::new(&s);
++    s.count(137);
++    let mut prev = 0;
++    for size in [1, 32, 1, 32, 0] {
++        for p in 48..80 {
++            if (p < 48 + prev) == (p < 48 + size) {
++                continue;
++            }
++            if p < 48 + size {
++                s.note(p, 127, None)
++            } else {
++                s.release(p)
++            }
++        }
++        prev = size;
++        let x: Vec<_> = m.by_ref().take(11025).collect();
++        let peak = x.iter().copied().map(f32::abs).fold(0., f32::max);
++        let rms = (x.iter().map(|a| a * a).sum::<f32>() / x.len() as f32).sqrt();
++        let step = x.windows(2).map(|a| (a[0] - a[1]).abs()).fold(0., f32::max);
++        println!("size {size} peak {peak} rms {rms} step {step}");
++        assert!(peak <= 0.6 && rms.is_finite());
++    }
++    s.stop_timed();
++    assert!(m.take(3000).count() < 2000);
++}
+diff --git a/v0.2.4/slowmidi/src/app.rs b/v0.2.4/slowmidi/src/app.rs
+index 8c661b5..aa0afb1 100644
+--- a/v0.2.4/slowmidi/src/app.rs
++++ b/v0.2.4/slowmidi/src/app.rs
+@@ -1,8 +1,14 @@
+ //! slowMidi — MIDI notation application with piano roll and notation views
+ 
++mod live;
++#[cfg(test)] mod live_tests;
++mod input;
++mod synth;
++mod score;
++
+ use egui::{ColorImage, Context, FontId, Key, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Vec2};
+ use midir::{MidiOutput, MidiOutputConnection};
+-use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
++use rodio::{OutputStream, OutputStreamHandle, Source};
+ use serde::{Deserialize, Serialize};
+ use slowcore::repaint::RepaintController;
+ use slowcore::theme::{menu_bar, SlowColors};
+@@ -150,75 +156,6 @@ fn pitch_has_accidental(pitch: u8) -> Option<bool> {
+ }
+ 
+ // ---------------------------------------------------------------
+-// Simple sine wave audio source
+-// ---------------------------------------------------------------
+-
+-/// A sine wave audio source for a single note
+-struct SineWave {
+-    freq: f32,
+-    sample_rate: u32,
+-    num_samples: usize,
+-    current_sample: usize,
+-}
+-
+-impl SineWave {
+-    fn new(freq: f32, duration_ms: u32) -> Self {
+-        let sample_rate = 44100;
+-        let num_samples = (sample_rate * duration_ms / 1000) as usize;
+-        Self {
+-            freq,
+-            sample_rate,
+-            num_samples,
+-            current_sample: 0,
+-        }
+-    }
+-}
+-
+-impl Source for SineWave {
+-    fn current_frame_len(&self) -> Option<usize> {
+-        None
+-    }
+-
+-    fn channels(&self) -> u16 {
+-        1
+-    }
+-
+-    fn sample_rate(&self) -> u32 {
+-        self.sample_rate
+-    }
+-
+-    fn total_duration(&self) -> Option<Duration> {
+-        Some(Duration::from_millis((self.num_samples as u64 * 1000) / self.sample_rate as u64))
+-    }
+-}
+-
+-impl Iterator for SineWave {
+-    type Item = f32;
+-
+-    fn next(&mut self) -> Option<Self::Item> {
+-        if self.current_sample >= self.num_samples {
+-            return None;
+-        }
+-
+-        let t = self.current_sample as f32 / self.sample_rate as f32;
+-        self.current_sample += 1;
+-
+-        // Simple envelope: attack/decay to avoid clicks
+-        let envelope = if self.current_sample < 500 {
+-            self.current_sample as f32 / 500.0
+-        } else if self.current_sample > self.num_samples - 500 {
+-            (self.num_samples - self.current_sample) as f32 / 500.0
+-        } else {
+-            1.0
+-        };
+-
+-        // Apply limiter: sine * envelope * master volume, then soft clip
+-        let sample = (t * self.freq * 2.0 * std::f32::consts::PI).sin() * 0.25 * envelope;
+-        // Soft limiter to prevent clipping and protect speakers
+-        Some(sample.tanh())
+-    }
+-}
+-
+ /// Convert MIDI note number to frequency
+ fn midi_to_freq(note: u8) -> f32 {
+     440.0 * 2.0_f32.powf((note as f32 - 69.0) / 12.0)
+@@ -228,7 +165,7 @@ fn midi_to_freq(note: u8) -> f32 {
+ // MIDI Note representation
+ // ---------------------------------------------------------------
+ 
+-#[derive(Clone, Debug, Serialize, Deserialize)]
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+ pub struct MidiNote {
+     /// MIDI note number (0-127, middle C = 60)
+     pub pitch: u8,
+@@ -256,7 +193,7 @@ impl MidiNote {
+ // ---------------------------------------------------------------
+ 
+ /// A tempo change at a specific beat position
+-#[derive(Clone, Debug, Serialize, Deserialize)]
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+ pub struct TempoChange {
+     pub beat: f32,
+     pub bpm: u32,
+@@ -267,7 +204,7 @@ pub struct TempoChange {
+ // ---------------------------------------------------------------
+ 
+ /// Crescendo or decrescendo hairpin marker
+-#[derive(Clone, Debug, Serialize, Deserialize)]
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+ pub struct Hairpin {
+     pub start_beat: f32,
+     pub end_beat: f32,
+@@ -275,14 +212,14 @@ pub struct Hairpin {
+ }
+ 
+ /// An explicitly placed dynamic marking (e.g. "f", "pp", "mf")
+-#[derive(Clone, Debug, Serialize, Deserialize)]
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+ pub struct DynamicMark {
+     pub beat: f32,
+     pub marking: String,
+ }
+ 
+ /// A mid-piece time signature change
+-#[derive(Clone, Debug, Serialize, Deserialize)]
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+ pub struct TimeSigChange {
+     pub beat: f32,
+     pub num: u8,
+@@ -290,7 +227,7 @@ pub struct TimeSigChange {
+ }
+ 
+ /// A mid-piece key signature change (accidentals: positive = sharps, negative = flats)
+-#[derive(Clone, Debug, Serialize, Deserialize)]
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+ pub struct KeySigChange {
+     pub beat: f32,
+     pub accidentals: i8,
+@@ -366,7 +303,7 @@ const FLAT_POSITIONS_BASS: [f32; 7] = [3.0, 1.5, 3.5, 2.0, 4.0, 2.5, 4.5];
+ // Project (song) data
+ // ---------------------------------------------------------------
+ 
+-#[derive(Clone, Debug, Serialize, Deserialize)]
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+ pub struct MidiProject {
+     pub name: String,
+     pub tempo: u32, // BPM (initial tempo at beat 0)
+@@ -481,6 +418,7 @@ enum PendingAction {
+ pub struct SlowMidiApp {
+     project: MidiProject,
+     file_path: Option<PathBuf>,
++    saved_bytes: Option<Vec<u8>>,
+     modified: bool,
+ 
+     // Undo/Redo
+@@ -510,6 +448,10 @@ pub struct SlowMidiApp {
+     playhead: f32, // Position in beats
+     play_start_time: Option<Instant>,
+     play_start_beat: f32,
++    // Signed sub-nanosecond remainder when rebasing a fractional loop.
++    loop_remainder: f64,
++    // The score editor applies tempo changes after the transport frame.
++    last_clock: Option<(Instant, u32, Vec<TempoChange>)>,
+ 
+     // Audio output
+     _audio_stream: Option<OutputStream>,
+@@ -517,11 +459,10 @@ pub struct SlowMidiApp {
+     /// Tracks which notes have been triggered in current playback (by index)
+     triggered_notes: HashSet<usize>,
+     /// External USB MIDI output (e.g. to an OP-1). None if no device present.
+-    midi_out: Option<MidiOutputConnection>,
++    midi_out: Option<Box<dyn FnMut([u8; 3])>>,
+     /// Display name of the connected MIDI device (shown in status bar)
+     midi_out_name: Option<String>,
+-    /// Notes currently sounding on the external MIDI device: (pitch, end_beat)
+-    active_midi_notes: Vec<(u8, f32)>,
++    live: live::Live,
+ 
+     // UI state
+     show_about: bool,
+@@ -530,7 +471,7 @@ pub struct SlowMidiApp {
+     is_saving: bool,
+     save_filename: String,
+     file_error: Option<String>,
+-    overwrite: Option<PathBuf>,
++    overwrite: Option<(PathBuf, Vec<u8>)>,
+     close_confirmed: bool,
+     /// Currently pressed piano key (for visual feedback)
+     pressed_key: Option<u8>,
+@@ -552,7 +493,10 @@ impl SlowMidiApp {
+     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+         let mut app = Self::initial(midi_dir());
+         (app._audio_stream, app.audio_handle) = OutputStream::try_default().ok().unzip();
+-        (app.midi_out, app.midi_out_name) = open_midi_output().unzip();
++        if let Some((mut conn, name)) = open_midi_output() {
++            app.midi_out = Some(Box::new(move |msg| { let _ = conn.send(&msg); }));
++            app.midi_out_name = Some(name);
++        }
+         app
+     }
+ 
+@@ -561,6 +505,7 @@ impl SlowMidiApp {
+         Self {
+             project: MidiProject::default(),
+             file_path: None,
++            saved_bytes: None,
+             modified: false,
+ 
+             undo_stack: Vec::new(),
+@@ -585,13 +530,15 @@ impl SlowMidiApp {
+             playhead: 0.0,
+             play_start_time: None,
+             play_start_beat: 0.0,
++            loop_remainder: 0.,
++            last_clock: None,
+ 
+             _audio_stream: None,
+             audio_handle: None,
+             triggered_notes: HashSet::new(),
+             midi_out: None,
+             midi_out_name: None,
+-            active_midi_notes: Vec::new(),
++            live: Default::default(),
+ 
+             show_about: false,
+             show_file_browser: false,
+@@ -671,65 +618,9 @@ impl SlowMidiApp {
+         }
+     }
+ 
+-    /// Play a single note. Routes to the external USB MIDI device if one
+-    /// is connected (e.g. an OP-1); otherwise falls back to the internal
+-    /// sine-wave synth so the user still hears something.
++    // Previews expire even when the transport is stationary.
+     fn play_note(&mut self, pitch: u8, duration_beats: f32) {
+-        // External MIDI output path (preferred when available)
+-        if let Some(ref mut conn) = self.midi_out {
+-            // Note On, channel 0, velocity 100
+-            let _ = conn.send(&[0x90, pitch, 100]);
+-            self.active_midi_notes.push((pitch, self.playhead + duration_beats));
+-            return;
+-        }
+-
+-        // Internal synth fallback
+-        if let Some(ref handle) = self.audio_handle {
+-            let freq = midi_to_freq(pitch);
+-            // Convert duration in beats to milliseconds using tempo at current playhead
+-            let current_bpm = tempo_at_beat(self.playhead, self.project.tempo, &self.project.tempo_changes);
+-            let duration_ms = (duration_beats * 60.0 * 1000.0 / current_bpm as f32) as u32;
+-            let duration_ms = duration_ms.min(8000); // Cap at 8 seconds
+-            let source = SineWave::new(freq, duration_ms);
+-            if let Ok(sink) = Sink::try_new(handle) {
+-                // Conservative volume to protect speakers
+-                sink.set_volume(0.3);
+-                sink.append(source);
+-                sink.detach(); // Let it play without blocking
+-            }
+-        }
+-    }
+-
+-    /// Send note-off messages for any external MIDI notes whose duration
+-    /// has elapsed. Called each frame during playback.
+-    fn flush_expired_midi_notes(&mut self) {
+-        if self.midi_out.is_none() { return; }
+-        let playhead = self.playhead;
+-        let mut still_active = Vec::with_capacity(self.active_midi_notes.len());
+-        for (pitch, end_beat) in self.active_midi_notes.drain(..) {
+-            if end_beat <= playhead {
+-                if let Some(ref mut conn) = self.midi_out {
+-                    // Note Off, channel 0, velocity 0
+-                    let _ = conn.send(&[0x80, pitch, 0]);
+-                }
+-            } else {
+-                still_active.push((pitch, end_beat));
+-            }
+-        }
+-        self.active_midi_notes = still_active;
+-    }
+-
+-    /// Silence all external MIDI notes immediately (for stop / loop / close).
+-    fn panic_all_midi_notes(&mut self) {
+-        if let Some(ref mut conn) = self.midi_out {
+-            for (pitch, _) in self.active_midi_notes.drain(..) {
+-                let _ = conn.send(&[0x80, pitch, 0]);
+-            }
+-            // Belt-and-suspenders: CC 123 (All Notes Off) on channel 0
+-            let _ = conn.send(&[0xB0, 123, 0]);
+-        } else {
+-            self.active_midi_notes.clear();
+-        }
++        self.timed_note(pitch, 100, duration_beats, Some(Instant::now()));
+     }
+ 
+     fn handle_keys(&mut self, ctx: &Context) {
+@@ -760,149 +651,179 @@ impl SlowMidiApp {
+             return;
+         }
+ 
+-        // Modifier shortcuts are always safe.
+-        // Bare-key shortcuts must not fire while the user is typing (e.g. in a BPM field).
+-        let typing = slowcore::is_typing(ctx);
++        // Let focused editors own their shortcuts (including select-all and undo).
++        if slowcore::is_typing(ctx) { return; }
+ 
+         ctx.input(|i| {
+-            let cmd = i.modifiers.command;
+-
+-            // Modifier-based shortcuts — always active
+-            if cmd && i.key_pressed(Key::N) { self.request(PendingAction::New); }
+-            if cmd && i.key_pressed(Key::O) { self.request(PendingAction::Open); }
+-            if cmd && i.key_pressed(Key::S) { self.save_project(); }
+-            if cmd && i.key_pressed(Key::A) { self.select_all(); }
+-            if cmd && i.key_pressed(Key::Z) {
+-                if i.modifiers.shift { self.redo(); } else { self.undo(); }
++            let pressed = |key, command, shift| i.events.iter().any(|e| {
++                matches!(e, egui::Event::Key { key: k, pressed: true, repeat, modifiers: mods, .. }
++                    if *k == key && (key != Key::Space || !repeat) && mods.command == command && mods.shift == shift
++                        && !mods.alt && (command || mods.is_none()))
++            });
++            let cmd = |key| pressed(key, true, false);
++            let bare = |key| pressed(key, false, false);
++            if cmd(Key::N) { self.request(PendingAction::New); }
++            if cmd(Key::O) { self.request(PendingAction::Open); }
++            if cmd(Key::S) { self.save_project(); }
++            if cmd(Key::A) { self.select_all(); }
++            if cmd(Key::Z) { self.undo(); }
++            if pressed(Key::Z, true, true) { self.redo(); }
++
++            if bare(Key::Space) { self.toggle_playback(); }
++            if bare(Key::Enter) { self.seek(0.); }
++            if bare(Key::ArrowLeft) { self.seek((self.playhead - 4.).max(0.)); }
++            if bare(Key::ArrowRight) { self.seek(self.playhead + 4.); }
++
++            // View switching
++            if bare(Key::Num1) {
++                if self.view_mode == ViewMode::Notation { self.scroll_y = 30.0 * KEY_HEIGHT; }
++                self.view_mode = ViewMode::PianoRoll;
++            }
++            if bare(Key::Num2) {
++                if self.view_mode == ViewMode::PianoRoll { self.scroll_y = 0.0; }
++                self.view_mode = ViewMode::Notation;
+             }
+ 
+-            // Bare-key shortcuts — suppressed while typing
+-            if !typing {
+-                // Transport
+-                if i.key_pressed(Key::Space) { self.toggle_playback(); }
+-                if i.key_pressed(Key::Enter) {
+-                    self.playhead = 0.0;
+-                    self.scroll_x = 0.0;
+-                    if self.view_mode == ViewMode::Notation { self.scroll_y = 0.0; }
+-                }
+-
+-                // Navigate by bar
+-                if i.key_pressed(Key::ArrowLeft) {
+-                    self.playhead = (self.playhead - 4.0).max(0.0);
+-                    if self.playing {
+-                        self.play_start_beat = self.playhead;
+-                        self.play_start_time = Some(std::time::Instant::now());
+-                    }
+-                }
+-                if i.key_pressed(Key::ArrowRight) {
+-                    self.playhead += 4.0;
+-                    if self.playing {
+-                        self.play_start_beat = self.playhead;
+-                        self.play_start_time = Some(std::time::Instant::now());
+-                    }
+-                }
+-
+-                // View switching
+-                if i.key_pressed(Key::Num1) {
+-                    if self.view_mode == ViewMode::Notation { self.scroll_y = 30.0 * KEY_HEIGHT; }
+-                    self.view_mode = ViewMode::PianoRoll;
+-                }
+-                if i.key_pressed(Key::Num2) {
+-                    if self.view_mode == ViewMode::PianoRoll { self.scroll_y = 0.0; }
+-                    self.view_mode = ViewMode::Notation;
+-                }
+-
+-                // Tool switching
+-                if i.key_pressed(Key::V) { self.edit_tool = EditTool::Select; }
+-                if i.key_pressed(Key::D) { self.edit_tool = EditTool::Draw; }
+-                if i.key_pressed(Key::P) { self.edit_tool = EditTool::Paint; }
+-                if i.key_pressed(Key::E) { self.edit_tool = EditTool::Erase; }
+-
+-                // Delete selected
+-                if i.key_pressed(Key::Backspace) || i.key_pressed(Key::Delete) {
+-                    self.delete_selected();
+-                }
+-
+-                // Zoom
+-                if !cmd {
+-                    if i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals) {
+-                        self.zoom = (self.zoom + 0.1).min(3.0);
+-                    }
+-                    if i.key_pressed(Key::Minus) {
+-                        self.zoom = (self.zoom - 0.1).max(0.3);
+-                    }
+-                }
++            // Tool switching
++            if bare(Key::V) { self.edit_tool = EditTool::Select; }
++            if bare(Key::D) { self.edit_tool = EditTool::Draw; }
++            if bare(Key::P) { self.edit_tool = EditTool::Paint; }
++            if bare(Key::E) { self.edit_tool = EditTool::Erase; }
+ 
+-                // Fullscreen
+-                if i.key_pressed(Key::F) && !cmd { self.fullscreen = !self.fullscreen; }
+-                if i.key_pressed(Key::Escape) && self.fullscreen { self.fullscreen = false; }
++            // Delete selected
++            if bare(Key::Backspace) || bare(Key::Delete) {
++                self.delete_selected();
+             }
++
++            // Fullscreen
++            if bare(Key::F) { self.fullscreen = !self.fullscreen; }
++            if bare(Key::Escape) && self.fullscreen { self.fullscreen = false; }
+         });
+ 
+         // Apply OS-level fullscreen
+         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+     }
+ 
++    fn seek(&mut self, beat: f32) {
++        let now = Instant::now();
++        self.expire(now, true);
++        self.triggered_notes.clear();
++        self.playhead = beat;
++        self.play_start_beat = beat;
++        self.last_clock = None;
++        self.loop_remainder = 0.;
++        self.play_start_time = self.playing.then_some(now);
++        if beat == 0. {
++            self.scroll_x = 0.;
++            if self.view_mode == ViewMode::Notation { self.scroll_y = 0.; }
++        }
++    }
++
++    // Wake for actual musical boundaries, including external note-offs.
++    // The normal e-ink repaint cadence is too slow for short notes.
++    fn next_boundary(&self) -> Option<Duration> {
++        if !self.playing { return None; }
++        let loop_end = self.live.take.is_none().then(|| self.project.notes.iter()
++            .map(|n| n.start + n.duration).fold(4.0_f32, f32::max));
++        let next = self.project.notes.iter().enumerate()
++            .filter(|(idx, n)| n.start >= self.playhead && !self.triggered_notes.contains(idx))
++            .map(|(_, n)| n.start)
++            .chain(loop_end)
++            .chain(self.live.timed.iter().filter_map(|(_, end)| match end {
++                live::End::Beat(beat) => Some(*beat),
++                _ => None,
++            }))
++            .min_by(f32::total_cmp)?;
++        Some(Duration::from_secs_f32(self.seconds_until(next).clamp(0., 0.25)))
++    }
++
+     fn toggle_playback(&mut self) {
++        self.last_clock = None;
+         if self.playing {
+             self.playing = false;
+             self.play_start_time = None;
+-            self.panic_all_midi_notes();
++            self.expire(Instant::now(), true);
+         } else {
+             self.playing = true;
+             self.play_start_time = Some(Instant::now());
+             self.play_start_beat = self.playhead;
++            self.loop_remainder = 0.;
+             // Clear triggered notes when starting playback
+             self.triggered_notes.clear();
+         }
+     }
+ 
+-    fn update_playback(&mut self) {
++    fn update_playback(&mut self, now: Instant) {
+         if self.playing {
++            // An edit takes effect at the last rendered beat. Preserve active
++            // gates and fired notes. Only the remaining interval uses the new map.
++            if let Some((at, bpm, map)) = &mut self.last_clock {
++                if *bpm != self.project.tempo || *map != self.project.tempo_changes {
++                    self.play_start_time = Some(*at);
++                    self.play_start_beat = self.playhead;
++                    self.loop_remainder = 0.;
++                    *bpm = self.project.tempo;
++                    map.clone_from(&self.project.tempo_changes);
++                }
++                *at = now;
++            } else {
++                self.last_clock = Some((now, self.project.tempo, self.project.tempo_changes.clone()));
++            }
+             if let Some(start_time) = self.play_start_time {
+-                let elapsed_secs = start_time.elapsed().as_secs_f32();
+-                let old_playhead = self.playhead;
++                let elapsed = now.saturating_duration_since(start_time);
++                let mut old_playhead = self.playhead;
+                 self.playhead = seconds_to_beat(
+                     self.play_start_beat,
+-                    elapsed_secs,
++                    elapsed.as_secs_f32(),
+                     self.project.tempo,
+                     &self.project.tempo_changes,
+                 );
+ 
++                if self.live.take.is_none() {
++                    let end = self.project.notes.iter()
++                        .map(|n| n.start + n.duration).fold(4.0_f32, f32::max);
++                    // Compare clocks before narrowing to score precision. Round
++                    // the cumulative boundary once at Instant's nanosecond scale.
++                    let first = self.seconds_between(self.play_start_beat, end);
++                    let late = elapsed.as_secs_f64() + self.loop_remainder - first;
++                    if late >= -0.5e-9 {
++                        let period = self.seconds_between(0., end);
++                        let cycles = ((late + 0.5e-9) / period).floor();
++                        let exact_phase = late - cycles * period;
++                        let phase = Duration::from_secs_f64(exact_phase.max(0.));
++                        self.loop_remainder = exact_phase - phase.as_secs_f64();
++                        self.expire(now, true);
++                        self.triggered_notes.clear();
++                        self.scroll_x = 0.;
++                        if self.view_mode == ViewMode::Notation { self.scroll_y = 0.; }
++                        old_playhead = 0.;
++                        self.play_start_beat = 0.;
++                        self.play_start_time = now.checked_sub(phase);
++                        self.playhead = seconds_to_beat(0., phase.as_secs_f32(), self.project.tempo, &self.project.tempo_changes);
++                    }
++                    // A frame just before wrap can round to the end in f32.
++                    self.playhead = self.playhead.min(end.next_down());
++                }
++
++                // Retire old gates before admitting contiguous attacks.
++                self.expire(now, false);
+                 // Find notes that the playhead just passed over
+-                let notes_to_play: Vec<(usize, u8, f32)> = self.project.notes.iter().enumerate()
++                let notes_to_play: Vec<(usize, u8, f32, u8)> = self.project.notes.iter().enumerate()
+                     .filter(|(idx, note)| {
+                         // Note starts between old and new playhead position
+-                        note.start >= old_playhead && note.start < self.playhead
++                        note.start >= old_playhead && note.start <= self.playhead
+                             && !self.triggered_notes.contains(idx)
+                     })
+-                    .map(|(idx, note)| (idx, note.pitch, note.duration))
++                    .map(|(idx, note)| (idx, note.pitch, note.duration, note.velocity))
+                     .collect();
+ 
+                 // Mark notes as triggered and play them
+-                for (idx, pitch, duration) in notes_to_play {
++                for (idx, pitch, duration, velocity) in notes_to_play {
+                     self.triggered_notes.insert(idx);
+-                    self.play_note(pitch, duration);
+-                }
+-
+-                // Release any external MIDI notes whose duration expired
+-                self.flush_expired_midi_notes();
+-
+-                // Loop at end of content
+-                let max_beat = self.project.notes.iter()
+-                    .map(|n| n.start + n.duration)
+-                    .fold(4.0_f32, |a, b| a.max(b));
+-                if self.playhead > max_beat {
+-                    // Silence any still-ringing MIDI notes before looping
+-                    self.panic_all_midi_notes();
+-                    self.playhead = 0.0;
+-                    self.play_start_time = Some(Instant::now());
+-                    self.play_start_beat = 0.0;
+-                    self.triggered_notes.clear(); // Reset for loop
+-                    // Snap view back to beginning when looping
+-                    self.scroll_x = 0.0;
+-                    if self.view_mode == ViewMode::Notation {
+-                        self.scroll_y = 0.0;
++                    let remaining = self.project.notes[idx].start + duration - self.playhead;
++                    // A stalled frame must not replay a burst of expired notes.
++                    if remaining > 0. {
++                        self.timed_note(pitch, velocity, remaining, None);
+                     }
+                 }
+             }
+@@ -923,6 +844,7 @@ impl SlowMidiApp {
+     }
+ 
+     fn request(&mut self, action: PendingAction) {
++        self.finish(Instant::now());
+         self.cancel_dialog();
+         self.pending_action = Some(action);
+         if !self.modified { self.execute_pending_action(); }
+@@ -939,12 +861,16 @@ impl SlowMidiApp {
+     }
+ 
+     fn replace_project(&mut self, project: MidiProject, path: Option<PathBuf>) {
+-        if !self.active_midi_notes.is_empty() { self.panic_all_midi_notes(); }
++        self.finish(Instant::now());
++        self.expire(Instant::now(), true);
+         self.playing = false;
+         self.play_start_time = None;
+         self.triggered_notes.clear();
+         self.project = project;
++        self.scale_root = 0;
++        self.scale_type = 0;
+         self.file_path = path;
++        self.saved_bytes = None;
+         self.modified = false;
+         self.selected_notes.clear();
+         self.undo_stack.clear();
+@@ -972,28 +898,51 @@ impl SlowMidiApp {
+         // Do not overwrite imported JSON projects with binary MIDI data.
+         let json = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+         let data = if json {
+-            serde_json::to_vec(&self.project).map_err(|_| ())
++            score::json(&self.project, self.scale_root, self.scale_type)
+         } else {
+             self.export_midi()
+         };
+         let Ok(data) = data else {
+-            self.file_error = Some("score timing cannot be saved in this format".into());
++            self.file_error = Some("score cannot be represented in this format · try Save As with .json".into());
+             self.pending_action = None;
+             return;
+         };
+-        let result = if replace {
+-            slowcore::storage::atomic_write(&path, &data)
++        // Never clear dirty state or execute a pending close unless this exact
++        // project (including sub-tick timing and markings) can be recovered.
++        if !matches!(Self::decode(&data), Ok((ref p, root, scale))
++            if p == &self.project && (root, scale) == (self.scale_root, self.scale_type))
++        {
++            self.file_error = Some("save would lose project data · choose another format".into());
++            self.pending_action = None;
++            return;
++        }
++        let current = self.file_path.as_ref() == Some(&path);
++        let confirmation = self.overwrite.take();
++        let expected = if current {
++            self.saved_bytes.as_deref()
+         } else {
+-            slowcore::storage::atomic_create(&path, &data)
++            confirmation.as_ref().filter(|(p, _)| p == &path).map(|(_, bytes)| bytes.as_slice())
++        };
++        let result = match (replace, expected) {
++            (true, Some(original)) => score::replace_unchanged(&path, original, &data, current, json),
++            // An unconfirmed replacement cannot clobber an existing file.
++            _ => slowcore::storage::atomic_create(&path, &data),
+         };
+         match result {
+             Ok(()) => {
+                 self.file_path = Some(path);
++                self.saved_bytes = Some(data);
+                 self.modified = false;
+                 self.execute_pending_action();
+             }
+             Err(e) if !replace && e.kind() == std::io::ErrorKind::AlreadyExists && path.is_file() => {
+-                self.overwrite = Some(path);
++                match std::fs::read(&path) {
++                    Ok(bytes) => self.overwrite = Some((path, bytes)),
++                    Err(e) => {
++                        self.file_error = Some(format!("cannot check existing file: {e}"));
++                        self.pending_action = None;
++                    }
++                }
+             }
+             Err(e) => {
+                 self.file_error = Some(format!("could not save {}: {e}", path.display()));
+@@ -1003,89 +952,18 @@ impl SlowMidiApp {
+     }
+ 
+     fn export_midi(&self) -> Result<Vec<u8>, ()> {
+-        use midly::{Header, Format, Timing, Smf, Track, TrackEvent, TrackEventKind, MidiMessage};
+-        use midly::num::{u4, u7, u28};
+-
+-        let ticks_per_beat: u16 = 480;
+-
+-        // Create MIDI events from notes
+-        let mut events: Vec<(u64, TrackEventKind)> = Vec::new();
+-
+-        // Never wrap an out-of-range tempo into a different value on export.
+-        let tempo = |bpm| {
+-            let micros = 60_000_000u32.checked_div(bpm).filter(|v| *v != 0).ok_or(())?;
+-            let value = midly::num::u24::try_from(micros).ok_or(())?;
+-            Ok::<_, ()>(TrackEventKind::Meta(midly::MetaMessage::Tempo(value)))
+-        };
+-        events.push((0, tempo(self.project.tempo)?));
+-        for tc in &self.project.tempo_changes {
+-            let tick = (tc.beat * ticks_per_beat as f32) as u64;
+-            events.push((tick, tempo(tc.bpm)?));
+-        }
+-
+-        // Convert notes to MIDI events
+-        for note in &self.project.notes {
+-            let start_tick = (note.start * ticks_per_beat as f32) as u64;
+-            let end_tick = ((note.start + note.duration) * ticks_per_beat as f32) as u64;
+-            let channel = u4::new(0);
+-            let key = u7::new(note.pitch);
+-            let vel = u7::new(note.velocity);
+-
+-            // Note on
+-            events.push((start_tick, TrackEventKind::Midi {
+-                channel,
+-                message: MidiMessage::NoteOn { key, vel },
+-            }));
+-
+-            // Note off
+-            events.push((end_tick, TrackEventKind::Midi {
+-                channel,
+-                message: MidiMessage::NoteOff { key, vel: u7::new(0) },
+-            }));
+-        }
+-
+-        // Sort by time
+-        events.sort_by_key(|(time, _)| *time);
+-
+-        // Convert to delta times
+-        let mut track: Track = Vec::new();
+-        let mut last_time = 0u64;
+-        for (time, kind) in events {
+-            let delta = u32::try_from(time - last_time).map_err(|_| ())?;
+-            track.push(TrackEvent {
+-                delta: u28::try_from(delta).ok_or(())?,
+-                kind,
+-            });
+-            last_time = time;
+-        }
+-
+-        // Add end of track
+-        track.push(TrackEvent {
+-            delta: u28::new(0),
+-            kind: TrackEventKind::Meta(midly::MetaMessage::EndOfTrack),
+-        });
+-
+-        let smf = Smf {
+-            header: Header {
+-                format: Format::SingleTrack,
+-                timing: Timing::Metrical(midly::num::u15::new(ticks_per_beat)),
+-            },
+-            tracks: vec![track],
+-        };
+-
+-        let mut buffer = Vec::new();
+-        smf.write(&mut buffer).map_err(|_| ())?;
+-        Ok(buffer)
++        score::midi(&self.project, self.scale_root, self.scale_type)
+     }
+ 
+     pub fn load_from_path(&mut self, path: PathBuf) {
+         // Parse into a separate project so even a bad final event leaves the
+         // previous score, undo history and playback untouched.
+         let result = std::fs::read(&path).map_err(|e| e.to_string())
+-            .and_then(|data| Self::decode(&data).map_err(String::from));
++            .and_then(|data| Self::decode(&data).map(|score| (score, data)).map_err(String::from));
+         match result {
+-            Ok((project, root, scale)) => {
++            Ok(((project, root, scale), bytes)) => {
+                 self.replace_project(project, Some(path));
++                self.saved_bytes = Some(bytes);
+                 self.scale_root = root;
+                 self.scale_type = scale;
+             }
+@@ -1096,9 +974,13 @@ impl SlowMidiApp {
+     fn decode(data: &[u8]) -> Result<(MidiProject, u8, usize), &'static str> {
+         if data.starts_with(b"MThd") || data.starts_with(b"RIFF") {
+             let smf = midly::Smf::parse(data).map_err(|_| "invalid MIDI")?;
++            // Ignore stale application data if another editor changed the SMF.
++            if let Some(saved) = score::embedded(&smf, data) {
++                return Ok(saved);
++            }
+             return Self::import_midi(&smf);
+         }
+-        let project: MidiProject = serde_json::from_slice(data).map_err(|_| "invalid project")?;
++        let mut project: MidiProject = serde_json::from_slice(data).map_err(|_| "invalid project")?;
+         if project.tempo == 0 || project.tempo_changes.iter().any(|c| c.bpm == 0)
+             || project.time_signature_num == 0 || project.time_signature_den == 0
+             || project.time_sig_changes.iter().any(|c| c.num == 0 || c.den == 0)
+@@ -1107,7 +989,11 @@ impl SlowMidiApp {
+         {
+             return Err("invalid score metadata");
+         }
+-        Ok((project, 0, 0))
++        // All clock conversions assume chronological order. Preserve the
++        // relative order of changes at the same beat.
++        project.tempo_changes.sort_by(|a, b| a.beat.total_cmp(&b.beat));
++        let (root, scale) = score::settings(data)?;
++        Ok((project, root, scale))
+     }
+ 
+     fn import_midi(smf: &midly::Smf) -> Result<(MidiProject, u8, usize), &'static str> {
+@@ -1121,41 +1007,32 @@ impl SlowMidiApp {
+ 
+         for track in &smf.tracks {
+             let mut time = 0u64;
+-            let mut pending_notes: std::collections::HashMap<u8, (f32, u8)> = std::collections::HashMap::new();
++            let mut pending_notes = HashMap::new();
+ 
+             for event in track {
+                 time += u64::from(event.delta.as_int());
+                 let beat = time as f32 / ticks_per_beat;
+ 
+                 match event.kind {
+-                    midly::TrackEventKind::Midi { message, .. } => {
+-                        match message {
+-                            midly::MidiMessage::NoteOn { key, vel } => {
+-                                if vel.as_int() > 0 {
+-                                    pending_notes.insert(key.as_int(), (beat, vel.as_int()));
+-                                } else {
+-                                    // Note off
+-                                    if let Some((start, velocity)) = pending_notes.remove(&key.as_int()) {
+-                                        project.notes.push(MidiNote {
+-                                            pitch: key.as_int(),
+-                                            start,
+-                                            duration: (beat - start).max(0.1),
+-                                            velocity,
+-                                        });
+-                                    }
+-                                }
+-                            }
+-                            midly::MidiMessage::NoteOff { key, .. } => {
+-                                if let Some((start, velocity)) = pending_notes.remove(&key.as_int()) {
+-                                    project.notes.push(MidiNote {
+-                                        pitch: key.as_int(),
+-                                        start,
+-                                        duration: (beat - start).max(0.1),
+-                                        velocity,
+-                                    });
+-                                }
++                    midly::TrackEventKind::Midi { message, channel } => {
++                        use midly::MidiMessage::{NoteOn, NoteOff};
++                        let key = match message {
++                            NoteOn { key, .. } | NoteOff { key, .. } => key.as_int(),
++                            _ => continue,
++                        };
++                        let queue = pending_notes.entry((channel.as_int(), key))
++                            .or_insert_with(std::collections::VecDeque::new);
++                        if let NoteOn { vel, .. } = message {
++                            if vel.as_int() > 0 {
++                                queue.push_back((beat, vel.as_int()));
++                                continue;
+                             }
+-                            _ => {}
++                        }
++                        if let Some((start, velocity)) = queue.pop_front() {
++                            project.notes.push(MidiNote {
++                                pitch: key, start, velocity,
++                                duration: (beat - start).max(1.0 / ticks_per_beat),
++                            });
+                         }
+                     }
+                     midly::TrackEventKind::Meta(midly::MetaMessage::Tempo(tempo)) => {
+@@ -1192,23 +1069,9 @@ impl SlowMidiApp {
+                         let accidentals = sf;
+                         if time == 0 {
+                             // Set initial scale from key signature
+-                            let root = match accidentals {
+-                                0 => 0,   // C
+-                                1 => 7,   // G
+-                                2 => 2,   // D
+-                                3 => 9,   // A
+-                                4 => 4,   // E
+-                                5 => 11,  // B
+-                                6 => 6,   // F#
+-                                -1 => 5,  // F
+-                                -2 => 10, // Bb
+-                                -3 => 3,  // Eb
+-                                -4 => 8,  // Ab
+-                                -5 => 1,  // Db
+-                                -6 => 6,  // Gb
+-                                _ => 0,
+-                            };
+-                            root_note = root;
++                            // Each sharp advances a fifth. Relative minor is
++                            // nine semitones above the major tonic.
++                            root_note = (7 * accidentals + if minor { 9 } else { 0 }).rem_euclid(12) as u8;
+                             // major = 1, minor = 2 in SCALE_TYPES
+                             scale = if minor { 2 } else { 1 };
+                         } else {
+@@ -1224,18 +1087,6 @@ impl SlowMidiApp {
+         }
+         // Ensure tempo changes are sorted by beat
+         project.tempo_changes.sort_by(|a, b| a.beat.partial_cmp(&b.beat).unwrap());
+-        // Deduplicate: strip consecutive changes that don't meaningfully shift BPM
+-        // (DAWs often encode micro-tempo humanization at every note)
+-        let mut deduped: Vec<TempoChange> = Vec::new();
+-        for tc in project.tempo_changes.drain(..) {
+-            if let Some(last) = deduped.last() {
+-                if (tc.bpm as i32 - last.bpm as i32).abs() <= 2 {
+-                    continue;
+-                }
+-            }
+-            deduped.push(tc);
+-        }
+-        project.tempo_changes = deduped;
+         // Sort time signature and key signature changes by beat
+         project.time_sig_changes.sort_by(|a, b| a.beat.partial_cmp(&b.beat).unwrap());
+         project.key_sig_changes.sort_by(|a, b| a.beat.partial_cmp(&b.beat).unwrap());
+@@ -1281,10 +1132,12 @@ impl SlowMidiApp {
+             if ui.button(play_label).clicked() {
+                 self.toggle_playback();
+             }
++            if ui.button("record").on_hover_text("four beats, then add notes at the playhead · choose input in keyboard").clicked() {
++                self.record(Instant::now());
++                ui.ctx().request_repaint();
++            }
+             if ui.button("|<").on_hover_text("rewind").clicked() {
+-                self.playhead = 0.0;
+-                self.play_start_time = Some(Instant::now());
+-                self.play_start_beat = 0.0;
++                self.seek(0.);
+             }
+ 
+             ui.separator();
+@@ -1298,9 +1151,9 @@ impl SlowMidiApp {
+             };
+             ui.menu_button(format!("tool: {}", tool_name), |ui| {
+                 if ui.button("select (v)").clicked() { self.edit_tool = EditTool::Select; ui.close_menu(); }
+-                if ui.button("draw (d)").clicked() { self.edit_tool = EditTool::Draw; ui.close_menu(); }
+-                if ui.button("paint (p)").clicked() { self.edit_tool = EditTool::Paint; ui.close_menu(); }
+-                if ui.button("erase (e)").clicked() { self.edit_tool = EditTool::Erase; ui.close_menu(); }
++                if ui.button(if self.live.enabled { "draw" } else { "draw (d)" }).clicked() { self.edit_tool = EditTool::Draw; ui.close_menu(); }
++                if ui.button(if self.live.enabled { "paint" } else { "paint (p)" }).clicked() { self.edit_tool = EditTool::Paint; ui.close_menu(); }
++                if ui.button(if self.live.enabled { "erase" } else { "erase (e)" }).clicked() { self.edit_tool = EditTool::Erase; ui.close_menu(); }
+                 ui.separator();
+                 ui.label("note duration:");
+                 for &(label, val) in &[("1/16", 0.25_f32), ("1/8", 0.5), ("1/4", 1.0), ("1/2", 2.0), ("whole", 4.0)] {
+@@ -1360,13 +1213,13 @@ impl SlowMidiApp {
+                     let root_label = SCALE_ROOT_NAMES[self.scale_root as usize];
+                     ui.menu_button(root_label, |ui| {
+                         for (i, name) in SCALE_ROOT_NAMES.iter().enumerate() {
+-                            if ui.button(*name).clicked() { self.scale_root = i as u8; ui.close_menu(); }
++                            if ui.button(*name).clicked() { self.scale_root = i as u8; self.modified = true; ui.close_menu(); }
+                         }
+                     });
+                     let scale_label = SCALE_TYPES[self.scale_type].0;
+                     ui.menu_button(scale_label, |ui| {
+                         for (i, (name, _)) in SCALE_TYPES.iter().enumerate() {
+-                            if ui.button(*name).clicked() { self.scale_type = i; ui.close_menu(); }
++                            if ui.button(*name).clicked() { self.scale_type = i; self.modified = true; ui.close_menu(); }
+                         }
+                     });
+                 });
+@@ -1557,8 +1410,14 @@ impl SlowMidiApp {
+         let beat_width = BEAT_WIDTH * self.zoom;
+         let piano_width = PIANO_WIDTH;
+ 
++        // Reveal the mapping once on enable/shift, then respect manual scrolling.
++        let max_scroll = (128. * key_height - rect.height()).max(0.);
++        if std::mem::take(&mut self.live.reveal) {
++            self.scroll_y = (120. - self.live.base as f32) * key_height - rect.height() / 2.;
++        }
++        self.scroll_y = self.scroll_y.clamp(0., max_scroll);
+         let visible_start_key = (self.scroll_y / key_height) as u8;
+-        let visible_keys = (rect.height() / key_height) as u8 + 2;
++        let visible_keys = ((rect.height() / key_height) as u8).saturating_add(2).min(128 - visible_start_key);
+ 
+         // Draw grid in the piano roll area
+         let grid_rect = Rect::from_min_max(
+@@ -1680,10 +1539,7 @@ impl SlowMidiApp {
+ 
+         // Draw piano keys on the left (after notes so they're always on top)
+         for i in 0..visible_keys {
+-            let key = 127u8.saturating_sub(visible_start_key + i);
+-            if key > 127 {
+-                continue;
+-            }
++            let key = 127 - (visible_start_key + i);
+ 
+             let y = rect.min.y + (i as f32) * key_height - (self.scroll_y % key_height);
+             let key_rect = Rect::from_min_size(
+@@ -1696,7 +1552,7 @@ impl SlowMidiApp {
+             let is_playing_active = self.playing && self.project.notes.iter().any(|n| {
+                 n.pitch == key && self.playhead >= n.start && self.playhead < n.start + n.duration
+             });
+-            let is_active = is_pressed || is_playing_active;
++            let is_active = is_pressed || is_playing_active || self.live.down(key);
+ 
+             // Key color - pressed keys invert
+             let (fill, text_color) = if is_active {
+@@ -1714,6 +1570,10 @@ impl SlowMidiApp {
+             painter.rect_filled(key_rect, 0.0, fill);
+             painter.rect_stroke(key_rect, 0.0, Stroke::new(1.0_f32, SlowColors::BLACK));
+ 
++            if self.live.enabled && key_height >= 9. && (self.live.base..self.live.base + 16).contains(&key) {
++                painter.text(key_rect.right_center() - Vec2::new(4., 0.), egui::Align2::RIGHT_CENTER,
++                    live::KEYS[(key-self.live.base) as usize].name(), FontId::proportional(10.), text_color);
++            }
+             // Note name (only for C notes)
+             if key % 12 == 0 {
+                 painter.text(
+@@ -1732,7 +1592,7 @@ impl SlowMidiApp {
+                 if pos.x > rect.min.x + piano_width {
+                     // Click in grid area
+                     let beat = ((pos.x - grid_rect.min.x + self.scroll_x) / beat_width).max(0.0);
+-                    let pitch = 127 - ((pos.y - rect.min.y + self.scroll_y) / key_height) as u8;
++                    let pitch = 127u8.saturating_sub(((pos.y - rect.min.y + self.scroll_y) / key_height) as u8);
+ 
+                     match self.edit_tool {
+                         EditTool::Draw | EditTool::Paint => {
+@@ -1812,7 +1672,7 @@ impl SlowMidiApp {
+                     }
+                 } else {
+                     // Click on piano keys - play the note and show visual feedback
+-                    let pitch = 127 - ((pos.y - rect.min.y + self.scroll_y) / key_height) as u8;
++                    let pitch = 127u8.saturating_sub(((pos.y - rect.min.y + self.scroll_y) / key_height) as u8);
+                     self.pressed_key = Some(pitch);
+                     self.key_press_time = Instant::now();
+                     self.play_note(pitch, 0.5);
+@@ -1825,7 +1685,7 @@ impl SlowMidiApp {
+             if let Some(pos) = response.interact_pointer_pos() {
+                 if pos.x > rect.min.x + piano_width {
+                     let beat = ((pos.x - grid_rect.min.x + self.scroll_x) / beat_width).max(0.0);
+-                    let raw_pitch = 127 - ((pos.y - rect.min.y + self.scroll_y) / key_height) as u8;
++                    let raw_pitch = 127u8.saturating_sub(((pos.y - rect.min.y + self.scroll_y) / key_height) as u8);
+                     let pitch = quantize_to_scale(raw_pitch, self.scale_root, SCALE_TYPES[self.scale_type].1);
+                     let quantized_beat = (beat / self.note_duration).floor() * self.note_duration;
+ 
+@@ -2704,6 +2564,13 @@ impl SlowMidiApp {
+     }
+ }
+ 
++impl Drop for SlowMidiApp {
++    fn drop(&mut self) {
++        self.finish(Instant::now());
++        self.expire(Instant::now(), true);
++    }
++}
++
+ impl eframe::App for SlowMidiApp {
+     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+         self.repaint.begin_frame(ctx);
+@@ -2722,8 +2589,20 @@ impl eframe::App for SlowMidiApp {
+ 
+ impl SlowMidiApp {
+     fn draw(&mut self, ctx: &Context, quit: bool) {
++        let now = Instant::now();
++        self.load_clef_textures(ctx);
++        let losing_focus = ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(false)));
++        let focused = ctx.input(|i| i.focused) && !losing_focus;
++        let available = !self.modal_open() && !self.close_confirmed && !slowcore::is_typing(ctx);
+         let native_close = ctx.input(|i| i.viewport().close_requested());
++        let recording = self.live.take.is_some();
++        let monitor = available && focused && !native_close && !quit;
++        // A viewport close has no timestamp. Retain the final ordered keys
++        // from the take, up to the first stop or explicit focus loss.
++        let final_batch = recording && (losing_focus || native_close || quit);
++        self.poll_frame(ctx, monitor, now, monitor || (available && final_batch));
+         if !self.close_confirmed && (quit || native_close) {
++            self.finish(now);
+             if self.modified {
+                 if native_close { ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose); }
+                 if quit {
+@@ -2733,13 +2612,29 @@ impl SlowMidiApp {
+             }
+             self.request(PendingAction::Close);
+         }
+-        self.load_clef_textures(ctx);
++        if !monitor {
++            self.finish(now);
++        }
+         if self.modal_open() {
+-            if ctx.input(|i| i.key_pressed(Key::Escape)) { self.cancel_dialog(); }
+-        } else if !self.close_confirmed {
++            // A stop in this batch cannot dismiss the prompt it just opened.
++            if !native_close && !quit && ctx.input(|i| i.events.iter().any(|e| matches!(e,
++                egui::Event::Key { key: Key::Escape, pressed: true, repeat: false, .. }
++            ))) { self.cancel_dialog(); }
++        } else if self.live.take.is_some() {
++            if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key {
++                key: Key::Escape | Key::Space, pressed: true, repeat: false, modifiers, ..
++            } if modifiers.is_none()))) {
++                self.finish(now);
++            }
++        } else if !recording && focused && !self.close_confirmed {
+             self.handle_keys(ctx);
+         }
+-        self.update_playback();
++        self.advance_take(now, ctx);
++        if self.playing {
++            self.update_playback(now);
++        } else {
++            self.expire(now, false);
++        }
+ 
+         // Auto-release pressed piano key after 500ms
+         if self.pressed_key.is_some() && self.key_press_time.elapsed().as_millis() > 500 {
+@@ -2754,80 +2649,86 @@ impl SlowMidiApp {
+             ui.set_enabled(!self.modal_open());
+             menu_bar(ui, |ui| {
+                 let action = window_control_buttons(ui);
+-                ui.menu_button("file", |ui| {
+-                    if ui.button("new        Cmd+N").clicked() {
+-                        self.request(PendingAction::New);
+-                        ui.close_menu();
+-                    }
+-                    if ui.button("open...    Cmd+O").clicked() {
+-                        self.request(PendingAction::Open);
+-                        ui.close_menu();
+-                    }
+-                    if ui.button("save       Cmd+S").clicked() {
+-                        self.save_project();
+-                        ui.close_menu();
+-                    }
+-                    if ui.button("save as...").clicked() {
+-                        self.browse(true);
+-                        ui.close_menu();
+-                    }
+-                });
+-                ui.menu_button("edit", |ui| {
+-                    let can_undo = !self.undo_stack.is_empty();
+-                    let can_redo = !self.redo_stack.is_empty();
+-                    if ui.add_enabled(can_undo, egui::Button::new("undo        Cmd+Z")).clicked() {
+-                        self.undo();
+-                        ui.close_menu();
+-                    }
+-                    if ui.add_enabled(can_redo, egui::Button::new("redo        Shift+Cmd+Z")).clicked() {
+-                        self.redo();
+-                        ui.close_menu();
+-                    }
+-                    ui.separator();
+-                    if ui.button("select all  Cmd+A").clicked() {
+-                        self.select_all();
+-                        ui.close_menu();
+-                    }
+-                    if ui.button("delete      Delete").clicked() {
+-                        self.delete_selected();
+-                        ui.close_menu();
+-                    }
+-                });
+-                ui.menu_button("view", |ui| {
+-                    if ui.button("piano roll  1").clicked() {
+-                        if self.view_mode == ViewMode::Notation {
+-                            self.scroll_y = 30.0 * KEY_HEIGHT;
++                ui.add_enabled_ui(self.live.take.is_none(), |ui| {
++                    ui.menu_button("file", |ui| {
++                        if ui.button("new        Cmd+N").clicked() {
++                            self.request(PendingAction::New);
++                            ui.close_menu();
+                         }
+-                        self.view_mode = ViewMode::PianoRoll;
+-                        ui.close_menu();
+-                    }
+-                    if ui.button("notation    2").clicked() {
+-                        if self.view_mode == ViewMode::PianoRoll {
+-                            self.scroll_y = 0.0;
++                        if ui.button("open...    Cmd+O").clicked() {
++                            self.request(PendingAction::Open);
++                            ui.close_menu();
+                         }
+-                        self.view_mode = ViewMode::Notation;
+-                        ui.close_menu();
+-                    }
+-                    ui.separator();
+-                    if ui.button("zoom in     Cmd+").clicked() {
+-                        self.zoom = (self.zoom + 0.1).min(3.0);
+-                        ui.close_menu();
+-                    }
+-                    if ui.button("zoom out    Cmd-").clicked() {
+-                        self.zoom = (self.zoom - 0.1).max(0.3);
+-                        ui.close_menu();
+-                    }
++                        if ui.button("save       Cmd+S").clicked() {
++                            self.save_project();
++                            ui.close_menu();
++                        }
++                        if ui.button("save as...").clicked() {
++                            self.browse(true);
++                            ui.close_menu();
++                        }
++                    });
++                    ui.menu_button("edit", |ui| {
++                        let can_undo = !self.undo_stack.is_empty();
++                        let can_redo = !self.redo_stack.is_empty();
++                        if ui.add_enabled(can_undo, egui::Button::new("undo        Cmd+Z")).clicked() {
++                            self.undo();
++                            ui.close_menu();
++                        }
++                        if ui.add_enabled(can_redo, egui::Button::new("redo        Shift+Cmd+Z")).clicked() {
++                            self.redo();
++                            ui.close_menu();
++                        }
++                        ui.separator();
++                        if ui.button("select all  Cmd+A").clicked() {
++                            self.select_all();
++                            ui.close_menu();
++                        }
++                        if ui.button("delete      Delete").clicked() {
++                            self.delete_selected();
++                            ui.close_menu();
++                        }
++                    });
++                    ui.menu_button("view", |ui| {
++                        if ui.button("piano roll  1").clicked() {
++                            if self.view_mode == ViewMode::Notation {
++                                self.scroll_y = 30.0 * KEY_HEIGHT;
++                            }
++                            self.view_mode = ViewMode::PianoRoll;
++                            ui.close_menu();
++                        }
++                        if ui.button("notation    2").clicked() {
++                            if self.view_mode == ViewMode::PianoRoll {
++                                self.scroll_y = 0.0;
++                            }
++                            self.view_mode = ViewMode::Notation;
++                            ui.close_menu();
++                        }
++                        ui.separator();
++                        if ui.button("zoom in     Cmd+").clicked() {
++                            self.zoom = (self.zoom + 0.1).min(3.0);
++                            ui.close_menu();
++                        }
++                        if ui.button("zoom out    Cmd-").clicked() {
++                            self.zoom = (self.zoom - 0.1).max(0.3);
++                            ui.close_menu();
++                        }
++                    });
+                 });
++                ui.menu_button("keyboard", |ui| self.keyboard_menu(ui));
+                 ui.menu_button("transport", |ui| {
++                    if self.live.take.is_some() {
++                        if ui.button("stop recording").clicked() { self.finish(Instant::now()); ui.close_menu(); }
++                        return;
++                    }
++                    if ui.button("record").clicked() { self.record(Instant::now()); ui.ctx().request_repaint(); ui.close_menu(); }
+                     let play_text = if self.playing { "stop   space" } else { "play   space" };
+                     if ui.button(play_text).clicked() {
+                         self.toggle_playback();
+                         ui.close_menu();
+                     }
+                     if ui.button("rewind").clicked() {
+-                        self.playhead = 0.0;
+-                        self.play_start_beat = 0.0;
+-                        self.play_start_time = Some(Instant::now());
++                        self.seek(0.);
+                         ui.close_menu();
+                     }
+                 });
+@@ -2844,6 +2745,7 @@ impl SlowMidiApp {
+         match win_action {
+             WindowAction::Close => self.request(PendingAction::Close),
+             WindowAction::Minimize => {
++                self.finish(Instant::now());
+                 let title = self.file_path.as_ref()
+                     .and_then(|p| p.file_name())
+                     .map(|n| format!("{} — slowMidi", n.to_string_lossy()))
+@@ -2857,18 +2759,30 @@ impl SlowMidiApp {
+         // Toolbar
+         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+             ui.set_enabled(!self.modal_open());
+-            self.render_toolbar(ui);
++            if self.live.take.is_some() {
++                ui.horizontal(|ui| {
++                    if ui.button("stop").clicked() { self.finish(Instant::now()); }
++                    if !self.live.enabled && self.live.input.active.is_none() {
++                        ui.label("choose an input in keyboard");
++                    } else {
++                        ui.label("space to stop");
++                    }
++                });
++            } else {
++                self.render_toolbar(ui);
++            }
+         });
+ 
+         // Status bar
+         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+             let effective_bpm = tempo_at_beat(self.playhead, self.project.tempo, &self.project.tempo_changes);
+             let midi = match &self.midi_out_name {
+-                Some(n) => format!(" | -> {}", n),
+-                None => String::new(),
++                Some(n) if self.live.input.active.is_none() => format!(" | -> {}", n),
++                _ => String::new(),
+             };
+             let status = format!(
+-                "{} notes | beat {:.1} | {} BPM | {}{}",
++                "{}{} notes | beat {:.1} | {} BPM | {}{}",
++                self.live_status(now),
+                 self.project.notes.len(),
+                 self.playhead,
+                 effective_bpm,
+@@ -2882,7 +2796,7 @@ impl SlowMidiApp {
+         egui::CentralPanel::default()
+             .frame(egui::Frame::none().fill(SlowColors::WHITE))
+             .show(ctx, |ui| {
+-                ui.set_enabled(!self.modal_open());
++                ui.set_enabled(!self.modal_open() && self.live.take.is_none());
+                 match self.view_mode {
+                     ViewMode::PianoRoll => self.render_piano_roll(ui),
+                     ViewMode::Notation => self.render_notation(ui),
+@@ -2895,13 +2809,12 @@ impl SlowMidiApp {
+                 ui.label(message);
+                 if ui.button("ok").clicked() { self.cancel_dialog(); }
+             });
+-        } else if let Some(path) = self.overwrite.clone() {
++        } else if let Some(path) = self.overwrite.as_ref().map(|(path, _)| path.clone()) {
+             egui::Window::new("replace file?").collapsible(false).resizable(false).show(ctx, |ui| {
+                 ui.label(format!("{} already exists.", path.display()));
+                 ui.horizontal(|ui| {
+                     if ui.button("cancel").clicked() { self.cancel_dialog(); }
+                     if ui.button("replace").clicked() {
+-                        self.overwrite = None;
+                         self.save_to_path(path, true);
+                     }
+                 });
+@@ -2951,9 +2864,21 @@ impl SlowMidiApp {
+             if let Some(r) = &resp { slowcore::dither::draw_window_shadow_large(ctx, r.response.rect); }
+         }
+ 
++        if self.modal_open() || self.close_confirmed || slowcore::is_typing(ctx) {
++            self.finish(Instant::now());
++        }
++        if self.close_confirmed { self.expire(Instant::now(), true); }
+         if self.close_confirmed && !native_close {
+             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+         }
++        // Mouse previews may start in the central panel after the frame's
++        // expiration pass. Schedule their release even on an idle display.
++        for (_, end) in &self.live.timed {
++            if let live::End::Time(t) = end { ctx.request_repaint_after(t.saturating_duration_since(Instant::now())); }
++        }
++        if let Some(delay) = self.next_boundary() {
++            ctx.request_repaint_after(delay.saturating_sub(now.elapsed()));
++        }
+         self.repaint.end_frame(ctx);
+     }
+ }
+@@ -3037,7 +2962,7 @@ mod tests {
+         assert!(app.export_midi().is_err());
+     }
+ 
+-    fn frame(app: &mut SlowMidiApp, ctx: &Context, events: Vec<Event>, quit: bool, red: bool) -> egui::FullOutput {
++    pub(super) fn frame(app: &mut SlowMidiApp, ctx: &Context, events: Vec<Event>, quit: bool, red: bool) -> egui::FullOutput {
+         let mut input = RawInput {
+             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760., 580.))),
+             events, ..Default::default()
+@@ -3048,7 +2973,7 @@ mod tests {
+         ctx.run(input, |ctx| app.draw(ctx, quit))
+     }
+ 
+-    fn click(app: &mut SlowMidiApp, ctx: &Context, text: &str) -> egui::FullOutput {
++    pub(super) fn click(app: &mut SlowMidiApp, ctx: &Context, text: &str) -> egui::FullOutput {
+         for _ in 0..3 { frame(app, ctx, vec![], false, false); }
+         let output = frame(app, ctx, vec![], false, false);
+         let pos = output.shapes.iter().find_map(|shape| match &shape.shape {

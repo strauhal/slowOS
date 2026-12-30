@@ -1,0 +1,189 @@
+diff --git a/buildroot/rootfs_overlay/etc/init.d/S99slowos b/buildroot/rootfs_overlay/etc/init.d/S99slowos
+index 61afded..55a296d 100755
+--- a/buildroot/rootfs_overlay/etc/init.d/S99slowos
++++ b/buildroot/rootfs_overlay/etc/init.d/S99slowos
+@@ -14,6 +14,7 @@ LOGFILE="/var/log/slowos.log"
+ # A daemon can publish its PID before exec makes its name visible.
+ # Never overlap that PID after a timeout, even if a name lookup misses it.
+ pending_pid=
++unresolved_launch=no
+ display_busy() {
+     if [ -n "$pending_pid" ] && [ -d "/proc/$pending_pid" ]; then return 0; fi
+     for name in cage xinit Xorg openbox slowdesktop; do
+@@ -81,6 +82,7 @@ session_sample() {
+ }
+ 
+ launch() {
++    [ "$unresolved_launch" = no ] || return 1
+     command -v pidof >/dev/null || return 1
+     if display_busy; then echo "display already in use"; return 1; fi
+     pending_pid=
+@@ -136,6 +138,14 @@ launch() {
+     done
+     rm -f "$REQUEST"
+     echo "$program failed readiness check"
++    # A successful background start without a sampled PID may still be
++    # running. Suppress further launches in this invocation, even if it
++    # actually exited. There is no identified target to stop.
++    if [ -z "$pending_pid" ]; then
++        unresolved_launch=yes
++        echo "$program launcher PID unresolved, blocking fallback"
++        return 1
++    fi
+     # Only stop this attempt, never signal arbitrary users of the display.
+     if launcher_id && [ "$launcher" = "$pending_pid" ]; then
+         start-stop-daemon -K -p "$PIDFILE" -x "/usr/bin/$program" -s TERM >> "$LOGFILE" 2>&1
+@@ -213,7 +223,7 @@ start() {
+         fi
+     fi
+ 
+-    if command -v cage >/dev/null 2>&1 && [ -e /dev/dri/card0 ]; then
++    if [ "$unresolved_launch" = no ] && command -v cage >/dev/null 2>&1 && [ -e /dev/dri/card0 ]; then
+         echo "starting with Wayland (cage)..."
+         # Let Cage choose the Wayland socket. Inheriting a non-existent
+         # parent compositor can select the wrong wlroots backend.
+diff --git a/pi-test/README.md b/pi-test/README.md
+index edc813d..fa9d135 100644
+--- a/pi-test/README.md
++++ b/pi-test/README.md
+@@ -103,6 +103,12 @@ Cleanup still waits for the original confirmation deadline. Process IDs
+ must be positive canonical signed 32-bit decimals and the attempt must
+ be a positive canonical u32. Init waits for the launcher name while its
+ PID exists in procfs.
++If a background start reports success but init never reads a valid launcher
++PID during discovery, init removes the request and fails without sending a
++stop or launching another display in this invocation. This also suppresses
++fallback if the launcher exited before publishing its PID. Separate starts,
++concurrent invocations and restart do not share this guard. Explicit stop
++still targets the PID file and display process names broadly.
+ It tries to stop a failed launch and blocks fallback while that PID or a
+ known display process remains visible. These samples cannot prove process
+ parentage, frame delivery or continued health after startup.
+diff --git a/pi-test/test_display.py b/pi-test/test_display.py
+index df40e4b..b94c2a1 100644
+--- a/pi-test/test_display.py
++++ b/pi-test/test_display.py
+@@ -9,7 +9,7 @@ INIT = (ROOT / "buildroot/rootfs_overlay/etc/init.d/S99slowos").read_text()
+ 
+ 
+ class Startup(unittest.TestCase):
+-    def simulate(self, case, fb=0, drm=0, ready=1):
++    def simulate(self, case, fb=0, drm=0, ready=1, followup=None):
+         with tempfile.TemporaryDirectory() as tmp:
+             d = Path(tmp)
+             for name in ("xinit", "openbox", "cage", "mkdir", "chmod", "modprobe"):
+@@ -18,6 +18,9 @@ class Startup(unittest.TestCase):
+             (d/"proc/self").mkdir(parents=True)
+             (d/"ln").symlink_to("/bin/ln")
+             scripts = {
++                "killall": """
++echo "killall $*" >> stops
++""",
+                 "pidof": """
+ [ -s state ] && [ ! -f hidden ] || exit 1
+ read name < state
+@@ -51,7 +54,11 @@ esac
+ """,
+                 "start-stop-daemon": """
+ if [ "$1" = -K ]; then
++    read t < tick
++    echo "$t $*" >> stops
+     [ "$CASE" = hidden-stuck ] && exit 0
++    [ "$CASE" = noexec ] && exit 0
++    [ -s pid ] || exit 1
+     [ "$CASE" = stuck ] || rm -f state ready lost dead hidden replacement duplicate multiple manywm proc/42
+     exit 0
+ fi
+@@ -62,6 +69,7 @@ case "$*" in
+ esac
+ read t < tick
+ echo "$mode $t" >> launches
++if [ -f attempted ] && [ -d proc/42 ]; then echo "overlap $t" >> launches; exit 1; fi
+ echo "$name" > state
+ ln -s self proc/42 || exit 1
+ echo 42 > pid
+@@ -109,6 +117,14 @@ case "$fault" in
+         exit 0 ;;
+ esac
+ case "$fault:$a" in
++    stuckpid:1) echo 1 > hidden; rm -f pid; exit 0 ;;
++    stuckpid:*|noexec:*) echo 1 > hidden; exit 0 ;;
++    exited:1) rm -f pid state proc/42; exit 0 ;;
++    gone:1) rm -f state proc/42; exit 0 ;;
++    earlybad:1) echo '42 142' > pid ;;
++    earlybad:2) echo 42 > pid ;;
++    latepid:1) rm -f pid; echo 1 > hidden; exit 0 ;;
++    latepid:2) echo 42 > pid; rm -f hidden ;;
+     launcher:1|compositor:3|lostlaunch:3) rm -f state proc/42; exit 0 ;;
+     before:1) echo 1 > dead; exit 0 ;;
+     retry:3) rm -f ready; exit 0 ;;
+@@ -164,17 +180,64 @@ echo "43 1 $phase" > ready
+                                ("/run/slowos-ready", "ready"), ("/var/run/slowos.pid", "pid"),
+                                ("/var/log/slowos.log", "log"), ("/etc/slowos-usb-verified", "absent")):
+                 script = script.replace(path, str(d/name))
+-            run = subprocess.run(["/bin/sh", "-s", "start"], input=script, text=True,
+-                                 cwd=d, capture_output=True, timeout=20,
+-                                 env=dict(PATH=tmp, CASE=case, FB=str(fb), DRM=str(drm),
+-                                          READY_AT=str(ready)))
+-            self.assertFalse((d/"ready.request").exists())
++            def invoke(action):
++                result = subprocess.run(["/bin/sh", "-s", action], input=script, text=True,
++                                        cwd=d, capture_output=True, timeout=20,
++                                        env=dict(PATH=tmp, CASE=case, FB=str(fb), DRM=str(drm),
++                                                 READY_AT=str(ready)))
++                self.assertFalse((d/"ready.request").exists())
++                return result
++
++            run = invoke("start")
++            if followup:
++                self.assertEqual(run.returncode, 1)
++                self.assertFalse((d/"stops").exists())
++                run = invoke(followup)
++            self.stops = ((d/"stops").read_text().replace(str(d/"pid"), "PIDFILE").splitlines()
++                          if (d/"stops").exists() else [])
++            self.tick = int((d/"tick").read_text())
++            self.survivor = (d/"proc/42").is_dir()
+             if case.startswith("once-") and case not in (
+                     "once-overflow", "once-huge", "once-hold-status", "once-pending-bad"):
+                 self.assertEqual((d/"writes").read_text().splitlines(), ["probe", "confirm"])
+             launches = (d/"launches").read_text().splitlines() if (d/"launches").exists() else []
+             return run.returncode, launches, run.stdout
+ 
++    def test_unresolved_launch(self):
++        for case, survives in (("stuckpid", True), ("exited", False)):
++            with self.subTest(case=case):
++                code, launches, out = self.simulate(case)
++                self.assertEqual(self.stops, [])
++                self.assertEqual((code, launches), (1, ["managed 0"]), out)
++                self.assertEqual((self.tick, self.survivor), (30, survives))
++                self.assertIn("launcher PID unresolved", out)
++        # Cage starts first, then fb0 becomes available during its timeout.
++        code, launches, out = self.simulate("stuckpid", fb=31)
++        self.assertEqual(self.stops, [])
++        self.assertEqual((code, launches, self.tick), (1, ["cage 30"], 60), out)
++
++    def test_identity_recovery(self):
++        for case, ready in (("healthy", 1), ("earlybad", 1), ("latepid", 1),
++                            ("delayed", 2), ("delayed", 30)):
++            with self.subTest(case=case, ready=ready):
++                code, launches, out = self.simulate(case, ready=ready)
++                self.assertEqual((code, launches, self.stops), (0, ["managed 0"], []), out)
++                self.assertIn("OK (xinit)", out)
++
++    def test_targeted_cleanup(self):
++        for case, tick, fallback in (("gone", 1, True), ("invisible", 30, True),
++                                     ("noexec", 30, False), ("pid-changed", None, False),
++                                     ("pid-extra", None, False)):
++            with self.subTest(case=case):
++                code, launches, out = self.simulate(case)
++                expected = [f"{tick} -K -p PIDFILE -x /usr/bin/xinit -s TERM"] if tick else []
++                self.assertEqual(self.stops, expected)
++                if fallback:
++                    self.assertEqual((code, launches), (0, ["managed 0", f"cage {tick}"]), out)
++                    self.assertIn("OK (cage)", out)
++                else:
++                    self.assertEqual((code, launches, self.survivor), (1, ["managed 0"], True), out)
++
+     def test_discovery(self):
+         for fb, drm, first in ((1, 0, "managed 1"), (30, 1, "managed 30"),
+                                (0, 1, "managed 0"), (0, -1, "managed 0"),

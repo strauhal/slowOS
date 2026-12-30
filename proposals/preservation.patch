@@ -1,0 +1,2447 @@
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1369,6 +1369,7 @@
+  "open",
+  "slowcore",
+  "trash",
++ "unicode-segmentation",
+ ]
+ 
+ [[package]]
+@@ -3963,6 +3964,7 @@
+  "serde_json",
+  "slowcore",
+  "trash",
++ "unicode-segmentation",
+ ]
+ 
+ [[package]]
+@@ -4646,9 +4648,9 @@
+ 
+ [[package]]
+ name = "unicode-segmentation"
+-version = "1.13.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "a559e63b5d8004e12f9bce88af5c6d939c58de839b7532cfe9653846cedd2a9e"
++version = "1.12.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f6ccf251212114b54433ec949fd6a7841275f9ada20dddd2f29e9ceea4501493"
+ 
+ [[package]]
+ name = "unicode-vo"
+diff --git a/files/Cargo.toml b/files/Cargo.toml
+--- a/files/Cargo.toml
++++ b/files/Cargo.toml
+@@ -6,6 +6,7 @@
+ description = "A minimal file explorer for the Slow Computer"
+ 
+ [dependencies]
++unicode-segmentation = "1.12"
+ slowcore = { path = "../slowcore" }
+ trash = { path = "../trash" }
+ egui.workspace = true
+diff --git a/files/src/app.rs b/files/src/app.rs
+--- a/files/src/app.rs
++++ b/files/src/app.rs
+@@ -7,17 +7,19 @@
+ use std::collections::{HashMap, HashSet};
+ use std::path::PathBuf;
+ use std::time::SystemTime;
+-use trash::{move_to_trash, restore_from_trash};
++use trash::{Candidate, Receipt};
+ 
+ fn icon_name(name: &str) -> String {
+-    if name.chars().nth(12).is_some() {
+-        format!("{}...", name.chars().take(11).collect::<String>())
++    use unicode_segmentation::UnicodeSegmentation;
++    if name.graphemes(true).nth(12).is_some() {
++        format!("{}...", name.graphemes(true).take(11).collect::<String>())
+     } else {
+         name.to_owned()
+     }
+ }
+ 
+ struct FileEntry {
++    listed: Option<Candidate>,
+     name: String,
+     name_lower: String,
+     path: PathBuf,
+@@ -52,7 +54,7 @@
+     file_icons: HashMap<String, TextureHandle>,
+     icons_loaded: bool,
+     /// Stack of deleted file paths for undo (most recent last)
+-    deleted_paths: Vec<PathBuf>,
++    deleted_paths: Vec<Receipt>,
+     /// Show new folder dialog
+     show_new_folder: bool,
+     /// New folder name input
+@@ -71,7 +73,7 @@
+     /// Show delete confirmation dialog
+     show_delete_confirm: bool,
+     /// Saved selection for delete confirmation (selection may change while dialog is open)
+-    delete_pending_paths: Vec<PathBuf>,
++    delete_pending_paths: Vec<Candidate>,
+ }
+ 
+ #[derive(Clone, Copy, PartialEq)]
+@@ -319,15 +321,12 @@
+                     let name = entry.file_name().to_string_lossy().to_string();
+                     if !self.show_hidden && name.starts_with('.') { continue; }
+ 
+-                    // Use file_type() from DirEntry (no extra stat on most platforms)
+-                    let ft = entry.file_type().ok();
+-                    let is_dir = ft.as_ref().map(|t| t.is_dir()).unwrap_or(false);
+-
+-                    // Only stat for size/modified (lazy — skip for directories)
++                    // Use one non-following stat for the displayed row and its identity.
++                    let meta = entry.metadata().ok();
++                    let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+                     let (size, modified) = if is_dir {
+                         (0, String::new())
+                     } else {
+-                        let meta = entry.metadata().ok();
+                         let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                         let modified = meta.as_ref()
+                             .and_then(|m| m.modified().ok())
+@@ -338,6 +337,7 @@
+ 
+                     let name_lower = name.to_lowercase();
+                     self.entries.push(FileEntry {
++                        listed: meta.as_ref().and_then(|m| Candidate::from_listing(&entry.path(), m).ok()),
+                         name,
+                         name_lower,
+                         path: entry.path(),
+@@ -387,9 +387,18 @@
+ 
+     fn request_delete(&mut self) {
+         if self.show_delete_confirm { return; }
+-        self.delete_pending_paths = self.selected.iter()
+-            .filter_map(|&i| self.entries.get(i).map(|entry| entry.path.clone())).collect();
++        let pending = self.selected.iter().filter_map(|&i| self.entries.get(i))
++            .map(|entry| entry.listed.as_ref()
++                .ok_or_else(|| std::io::Error::other("Missing listing identity"))?
++                .prepare()).collect::<std::io::Result<Vec<_>>>();
++        match pending {
++            Ok(items) => self.delete_pending_paths = items,
++            Err(err) => { self.error_msg = Some(format!("Refresh and review selection. {err}")); return; }
++        }
+         self.show_delete_confirm = !self.delete_pending_paths.is_empty();
++        self.dragging = None;
++        self.drag_preview = None;
++        self.marquee_start = None;
+     }
+ 
+     fn delete_selected(&mut self) {
+@@ -397,9 +406,9 @@
+         let mut deleted_in_batch = Vec::new();
+         let mut errors = Vec::new();
+         for path in self.delete_pending_paths.drain(..) {
+-            match move_to_trash(&path) {
+-                Ok(()) => deleted_in_batch.push(path),
+-                Err(e) => errors.push(format!("{}: {e}", path.display())),
++            match path.commit() {
++                Ok(receipt) => deleted_in_batch.push(receipt),
++                Err(e) => errors.push(format!("{}: {e}", path.path().display())),
+             }
+         }
+ 
+@@ -422,17 +431,61 @@
+         }
+ 
+         let count = self.deleted_paths.len();
+-        self.deleted_paths.retain(|path| restore_from_trash(path).is_err());
+-        let failed = self.deleted_paths.len();
++        let mut details = Vec::new();
++        self.deleted_paths.retain(|path| match path.restore() {
++            Ok(()) => false,
++            Err(err) => {
++                details.push(format!("{}: {err}", path.original.display()));
++                !matches!(path.retired(), Ok(true))
++            }
++        });
++        let failed = details.len();
+         self.error_msg = Some(if failed == 0 {
+             format!("Restored {count} item(s)")
+         } else {
+-            format!("Could not restore {failed} of {count}. Check for name conflicts and retry.")
++            format!("Review {failed} of {count} restore results. {}", details.join(", "))
+         });
+         self.refresh();
+     }
+ 
++    fn confirmation(&mut self, ctx: &Context) {
++        if ctx.input(|i| i.key_pressed(Key::Escape)) {
++            self.show_delete_confirm = false;
++            self.delete_pending_paths.clear();
++            return;
++        }
++        let resp = egui::Window::new("confirm delete")
++            .collapsible(false).resizable(false)
++            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
++            .show(ctx, |ui| {
++                ui.label("Move these items to Trash?");
++                ui.label("Cross-volume moves keep a SlowOS-recovery-* file in the source folder. Review it manually.");
++                egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
++                    for item in &self.delete_pending_paths {
++                        ui.label(item.path().display().to_string());
++                    }
++                });
++                ui.add_space(8.0);
++                ui.horizontal(|ui| {
++                    if ui.button("cancel").clicked() {
++                        self.show_delete_confirm = false;
++                        self.delete_pending_paths.clear();
++                    }
++                    if ui.button("delete").clicked() {
++                        self.show_delete_confirm = false;
++                        self.delete_selected();
++                    }
++                });
++            });
++        if let Some(r) = &resp {
++            slowcore::dither::draw_window_shadow(ctx, r.response.rect);
++        }
++    }
++
+     fn handle_keys(&mut self, ctx: &Context) {
++        if self.show_delete_confirm || self.show_new_folder || self.show_about || self.show_shortcuts || ctx.memory(|m| m.any_popup_open()) {
++            return;
++        }
+         slowcore::theme::consume_special_keys(ctx);
+         let typing = slowcore::is_typing(ctx);
+         ctx.input(|i| {
+@@ -1153,8 +1206,13 @@
+             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+         }
++        self.handle_keys(ctx);
++        if self.show_delete_confirm {
++            self.confirmation(ctx);
++            self.repaint.end_frame(ctx);
++            return;
++        }
+         self.ensure_file_icons(ctx);
+-        self.handle_keys(ctx);
+ 
+         let win_action = egui::TopBottomPanel::top("menu").show(ctx, |ui| {
+             menu_bar(ui, |ui| {
+@@ -1232,6 +1290,11 @@
+                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+             }
+             WindowAction::None => {}
++        }
++        if self.show_delete_confirm {
++            self.confirmation(ctx);
++            self.repaint.end_frame(ctx);
++            return;
+         }
+         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| self.render_toolbar(ui));
+         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+@@ -1398,36 +1461,6 @@
+         }
+ 
+         // Draw drag preview silhouette following cursor
+-        // Delete confirmation dialog
+-        if self.show_delete_confirm {
+-            let count = self.delete_pending_paths.len();
+-            let msg = if count == 1 {
+-                "move this item to trash?".to_string()
+-            } else {
+-                format!("move {} items to trash?", count)
+-            };
+-            let resp = egui::Window::new("confirm delete")
+-                .collapsible(false).resizable(false)
+-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+-                .show(ctx, |ui| {
+-                    ui.label(&msg);
+-                    ui.add_space(8.0);
+-                    ui.horizontal(|ui| {
+-                        if ui.button("cancel").clicked() {
+-                            self.show_delete_confirm = false;
+-                            self.delete_pending_paths.clear();
+-                        }
+-                        if ui.button("delete").clicked() {
+-                            self.show_delete_confirm = false;
+-                            self.delete_selected();
+-                        }
+-                    });
+-                });
+-            if let Some(r) = &resp {
+-                slowcore::dither::draw_window_shadow(ctx, r.response.rect);
+-            }
+-        }
+-
+         if let (Some((icon_key, name, count)), Some(pos)) = (&self.drag_preview, ctx.input(|i| i.pointer.hover_pos())) {
+             let painter = ctx.layer_painter(egui::LayerId::new(
+                 egui::Order::Foreground,
+diff --git a/slowcore/src/safety.rs b/slowcore/src/safety.rs
+--- a/slowcore/src/safety.rs
++++ b/slowcore/src/safety.rs
+@@ -56,26 +56,39 @@
+ pub fn is_system_path(path: &Path) -> bool {
+     let home = match directories::BaseDirs::new() {
+         Some(d) => d.home_dir().to_path_buf(),
+-        None => return false,
++        None => return true,
+     };
+ 
+-    // Direct children of home that are system folders
+-    if path.parent() == Some(&home) {
+-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+-            if SYSTEM_FOLDERS.contains(&name) {
+-                return true;
+-            }
+-        }
++    fn protected(path: &Path, home: &Path) -> bool {
++        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
++            return false;
++        };
++        (path.parent() == Some(home)
++            && SYSTEM_FOLDERS.iter().any(|n| name.eq_ignore_ascii_case(n)))
++            || (path.starts_with(home)
++                && BUNDLED_CONTENT.iter().any(|n| name.eq_ignore_ascii_case(n)))
+     }
+ 
+-    // Bundled content anywhere under home
+-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+-        if BUNDLED_CONTENT.contains(&name) && path.starts_with(&home) {
+-            return true;
+-        }
++    if protected(path, &home) {
++        return true;
+     }
+-
+-    false
++    // Resolve aliases of the parent, never a final symlink being moved.
++    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
++        return true;
++    };
++    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
++    let (Ok(parent), Ok(home)) = (parent.canonicalize(), home.canonicalize()) else {
++        return true;
++    };
++    let actual = parent.join(name);
++    if protected(&actual, &home) {
++        return true;
++    }
++    match actual.symlink_metadata() {
++        Ok(meta) if meta.is_dir() => actual.canonicalize().map_or(true, |p| protected(&p, &home)),
++        Ok(_) => false,
++        Err(_) => true,
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/slowcore/src/storage.rs b/slowcore/src/storage.rs
+--- a/slowcore/src/storage.rs
++++ b/slowcore/src/storage.rs
+@@ -268,9 +268,45 @@
+     std::fs::rename(from, to)
+ }
+ 
++/// Atomically exchange two existing names. Unlike a replacing rename this
++/// leaves the displaced file accessible even if an unlocked writer raced us.
++#[cfg(any(target_os = "linux", target_os = "macos"))]
++pub fn exchange_files(a: &Path, b: &Path) -> std::io::Result<()> {
++    use std::{ffi::CString, os::unix::ffi::OsStrExt};
++    let a = CString::new(a.as_os_str().as_bytes())?;
++    let b = CString::new(b.as_os_str().as_bytes())?;
++    // SAFETY: both nul-terminated strings live for the syscall.
++    let rc = unsafe {
++        #[cfg(target_os = "macos")]
++        { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) }
++        #[cfg(target_os = "linux")]
++        { libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, a.as_ptr(),
++            libc::AT_FDCWD, b.as_ptr(), libc::RENAME_EXCHANGE) }
++    };
++    if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
++}
++
++#[cfg(not(any(target_os = "linux", target_os = "macos")))]
++pub fn exchange_files(_: &Path, _: &Path) -> std::io::Result<()> {
++    Err(std::io::ErrorKind::Unsupported.into())
++}
++
+ /// Replace a private app data file only after a complete write in the same directory.
+ pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
+     write_temp(path, data, |temp| std::fs::rename(temp, path))
++}
++
++/// Sync the completed file before publication and its directory afterwards.
++pub fn durable_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
++    write_temp(path, data, |temp| {
++        std::fs::File::open(temp)?.sync_all()?;
++        std::fs::rename(temp, path)?;
++        #[cfg(unix)]
++        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
++            std::fs::File::open(parent)?.sync_all()?;
++        }
++        Ok(())
++    })
+ }
+ 
+ /// Publish a new document only if the destination is still unused.
+diff --git a/slownotes/Cargo.toml b/slownotes/Cargo.toml
+--- a/slownotes/Cargo.toml
++++ b/slownotes/Cargo.toml
+@@ -6,6 +6,7 @@
+ description = "A minimal note-taking app for the Slow Computer"
+ 
+ [dependencies]
++unicode-segmentation = "1.12"
+ slowcore = { path = "../slowcore" }
+ egui.workspace = true
+ eframe.workspace = true
+diff --git a/slownotes/src/app.rs b/slownotes/src/app.rs
+--- a/slownotes/src/app.rs
++++ b/slownotes/src/app.rs
+@@ -8,6 +8,8 @@
+ use slowcore::text_edit::WordDragState;
+ use slowcore::theme::{menu_bar, SlowColors};
+ use slowcore::widgets::{status_bar, window_control_buttons, WindowAction};
++use std::{fs, io, path::PathBuf};
++use unicode_segmentation::UnicodeSegmentation;
+ 
+ /// Trash restores an ordinary text file the user can open in slowWrite.
+ fn trash_note(note: &Note) -> std::io::Result<()> {
+@@ -34,7 +36,7 @@
+     trash::trash_text(&docs.join(filename), &content)
+ }
+ 
+-#[derive(Clone, Debug, Serialize, Deserialize)]
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+ pub struct Note {
+     pub id: u64,
+     pub title: String,
+@@ -58,12 +60,12 @@
+     }
+ 
+     fn character_count(&self) -> usize {
+-        self.body.chars().count()
++        self.body.graphemes(true).count()
+     }
+ 
+     fn preview(&self) -> String {
+         let first_line = self.body.lines().next().unwrap_or("");
+-        if let Some((end, _)) = first_line.char_indices().nth(60) {
++        if let Some((end, _)) = first_line.grapheme_indices(true).nth(60) {
+             format!("{}...", &first_line[..end])
+         } else if first_line.is_empty() {
+             "empty note".into()
+@@ -80,21 +82,194 @@
+ #[derive(Serialize, Deserialize, Default)]
+ struct NoteStore {
+     notes: Vec<Note>,
++    #[serde(skip)]
++    baseline: Option<Vec<u8>>,
++    #[serde(skip)]
++    conflict: Option<PathBuf>,
+ }
+ 
+ impl NoteStore {
+-    fn load() -> std::io::Result<Self> {
+-        match std::fs::read(config_dir("slownote").join("notes.json")) {
+-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
++    fn disk() -> io::Result<Option<Vec<u8>>> {
++        match fs::read(config_dir("slownote").join("notes.json")) {
++            Ok(bytes) => Ok(Some(bytes)),
++            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+             Err(e) => Err(e),
+         }
+     }
+ 
+-    fn save(&self) -> std::io::Result<()> {
++    fn load() -> io::Result<Self> {
++        let Some(bytes) = Self::disk()? else {
++            return Ok(Self::default());
++        };
++        let mut store: Self = serde_json::from_slice(&bytes)?;
++        store.baseline = Some(bytes);
++        Ok(store)
++    }
++
++    // Participating writers compare the exact snapshot under the same stable lock.
++    // External writers can still race the checks. Keep displaced bytes for inspection.
++    fn begin(&mut self) -> io::Result<fs::File> {
+         let dir = config_dir("slownote");
+-        std::fs::create_dir_all(&dir)?;
+-        slowcore::storage::atomic_write(&dir.join("notes.json"), &serde_json::to_vec_pretty(self)?)
++        fs::create_dir_all(&dir)?;
++        let guard = fs::OpenOptions::new()
++            .create(true)
++            .append(true)
++            .open(dir.join(".notes.lock"))?;
++        guard.lock()?;
++        self.check_current()?;
++        Ok(guard)
++    }
++
++    // Give every version a separate, identifiable recovery path. If the
++    // process exits mid-exchange the old and new versions remain inspectable.
++    fn snapshot(&self, bytes: &[u8]) -> io::Result<PathBuf> {
++        Self::stage(bytes, config_dir("slownote").join("Conflicts"))
++    }
++
++    fn stage(bytes: &[u8], folder: PathBuf) -> io::Result<PathBuf> {
++        let dir = config_dir("slownote");
++        fs::create_dir_all(&folder)?;
++        if !fs::symlink_metadata(&folder)?.is_dir() {
++            return Err(io::Error::other("Check the notes recovery folder"));
++        }
++        for i in 0u64.. {
++            let path = folder.join(format!(
++                "notes-{}-{}-{i}.json",
++                Local::now().format("%Y%m%d-%H%M%S"),
++                std::process::id()
++            ));
++            match slowcore::storage::atomic_create(&path, bytes) {
++                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
++                result => result?,
++            }
++            fs::File::open(&path)?.sync_all()?;
++            #[cfg(unix)]
++            {
++                fs::File::open(&folder)?.sync_all()?;
++                if folder != dir {
++                    fs::File::open(&dir)?.sync_all()?;
++                }
++            }
++            return Ok(path);
++        }
++        unreachable!()
++    }
++
++    fn check_current(&mut self) -> io::Result<()> {
++        if Self::disk()? != self.baseline {
++            self.conflict = Some(self.snapshot(&serde_json::to_vec_pretty(self)?)?);
++            return Err(io::Error::other(
++                "Notes changed. Local version saved separately.",
++            ));
++        }
++        Ok(())
++    }
++
++    fn recovery_error(&self, status: &str, displaced: Option<&std::path::Path>, err: io::Error) -> io::Error {
++        let mut message = format!("{status} Inspect notes.json.");
++        if let Some(path) = displaced {
++            message.push_str(&format!(" Check the displaced file at {}.", path.display()));
++        }
++        if let Some(snapshot) = &self.conflict {
++            message.push_str(&format!(" Local snapshot at {}.", snapshot.display()));
++        } else {
++            message.push_str(" No separate local snapshot confirmed. Keep the draft open.");
++        }
++        io::Error::other(format!("{message} {err}"))
++    }
++
++    fn write_locked(&mut self, _guard: &fs::File) -> io::Result<()> {
++        use slowcore::storage::{exchange_files, rename_noreplace};
++        let dir = config_dir("slownote");
++        let path = dir.join("notes.json");
++        let bytes = serde_json::to_vec_pretty(self)?;
++        self.check_current()?;
++        let recovery = Self::stage(&bytes, dir.clone())?;
++
++        // The lock only coordinates participating writers. Compare again
++        // after staging and inspect the file actually displaced by exchange.
++        if Self::disk()? != self.baseline {
++            self.conflict = Some(recovery);
++            return Err(io::Error::other(
++                "Concurrent change. Local version saved separately.",
++            ));
++        }
++        let existing = self.baseline.is_some();
++        let publish = if existing {
++            if !fs::symlink_metadata(&path)?.is_file() {
++                return Err(io::Error::other(
++                    "Refusing to exchange a non-regular notes file",
++                ));
++            }
++            exchange_files(&recovery, &path)
++        } else {
++            rename_noreplace(&recovery, &path)
++        };
++        if let Err(e) = publish {
++            return Err(io::Error::other(format!(
++                "Publication failed. Inspect {}. {e}",
++                recovery.display()
++            )));
++        }
++        let sync = || -> io::Result<()> {
++            #[cfg(unix)]
++            {
++                fs::File::open(&dir)?.sync_all()?;
++            }
++            Ok(())
++        };
++        let verify = || -> io::Result<()> {
++            if Self::disk()?.as_deref() != Some(&bytes)
++                || (existing
++                    && (Some(fs::read(&recovery)?) != self.baseline
++                        || !fs::symlink_metadata(&recovery)?.is_file()))
++            {
++                return Err(io::Error::other("Concurrent change during publication"));
++            }
++            Ok(())
++        };
++        let published = sync().and_then(|_| verify());
++        if let Err(e) = published {
++            // Never blindly overwrite the current path on error. An exchange
++            // back also keeps anything displaced by the rollback.
++            let unchanged_main = Self::disk().is_ok_and(|data| data.as_ref() == Some(&bytes));
++            let rollback = if existing
++                && unchanged_main
++                && fs::symlink_metadata(&recovery).is_ok_and(|m| m.is_file())
++                && fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
++            {
++                match exchange_files(&recovery, &path).and_then(|_| sync()) {
++                    Ok(()) if Self::disk().is_ok_and(|current| current == self.baseline) => {
++                        "Previous bytes visible again."
++                    }
++                    Ok(()) => "Displaced version exchanged back. Inspect both files.",
++                    Err(_) => "Rollback durability unknown.",
++                }
++            } else {
++                "No rollback attempted."
++            };
++            // Preserve the in-memory draft too if a third writer changed
++            // either path. Only offer reload once that copy is synced.
++            self.conflict = self.snapshot(&bytes).ok();
++            return Err(self.recovery_error(
++                &format!("Save uncertain. {rollback}"),
++                existing.then_some(recovery.as_path()),
++                e,
++            ));
++        }
++        // A writer can still hold the displaced inode after verification.
++        // Keep its unique, already directory-synced name for manual recovery.
++        if let Err(err) = verify() {
++            self.conflict = self.snapshot(&bytes).ok();
++            return Err(self.recovery_error("Late change.", existing.then_some(recovery.as_path()), err));
++        }
++        self.baseline = Some(bytes);
++        Ok(())
++    }
++
++    fn save(&mut self) -> io::Result<()> {
++        let guard = self.begin()?;
++        self.write_locked(&guard)
+     }
+ 
+     fn remove(
+@@ -102,10 +277,19 @@
+         idx: usize,
+         archive: impl FnOnce(&Note) -> std::io::Result<()>,
+     ) -> std::io::Result<()> {
+-        archive(&self.notes[idx])?;
++        let guard = self.begin()?;
++        archive(self.notes.get(idx).ok_or(io::ErrorKind::InvalidInput)?)?;
++        self.check_current()?;
+         let note = self.notes.remove(idx);
+-        if let Err(e) = self.save() {
+-            self.notes.insert(idx, note);
++        let previous = self.baseline.clone();
++        if let Err(e) = self.write_locked(&guard) {
++            if self.baseline == previous {
++                self.notes.insert(idx, note);
++                // The pre-delete local version must include the intended note.
++                if self.conflict.is_some() {
++                    self.conflict = self.snapshot(&serde_json::to_vec_pretty(self)?).ok();
++                }
++            }
+             return Err(e);
+         }
+         Ok(())
+@@ -115,6 +299,7 @@
+ pub struct SlowNoteApp {
+     store: NoteStore,
+     pending_delete: Option<usize>,
++    intended: Option<Note>,
+     load_error: Option<String>,
+     save_error: Option<String>,
+     selected: Option<usize>,
+@@ -144,6 +329,7 @@
+         };
+         Self {
+             pending_delete: None,
++            intended: None,
+             load_error,
+             save_error: None,
+             store,
+@@ -167,19 +353,26 @@
+             .store
+             .save()
+             .err()
+-            .map(|e| format!("unsaved changes: {e}"));
++            .map(|e| format!("Check save status. {e}"));
+     }
+ 
+     fn request_delete(&mut self) {
+-        self.pending_delete = self.selected;
++        self.intended = self.selected.and_then(|i| self.store.notes.get(i)).cloned();
++        self.pending_delete = self.selected.filter(|_| self.intended.is_some());
+     }
+ 
+     fn confirm_delete(&mut self) {
+         let Some(idx) = self.pending_delete.take() else {
+             return;
+         };
++        if self.intended.take().as_ref() != self.store.notes.get(idx) {
++            self.save_error = Some("Note changed. Review before deleting.".into());
++            return;
++        }
+         if let Err(e) = self.store.remove(idx, trash_note) {
+-            self.save_error = Some(format!("note kept: {e}"));
++            self.save_error = Some(format!(
++                "Deletion interrupted. Check notes.json and Trash. {e}"
++            ));
+             return;
+         }
+         self.save_error = None;
+@@ -330,6 +523,32 @@
+             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+         }
++        if self.store.conflict.is_none()
++            && self.save_error.is_some()
++            && ctx.input(|i| i.viewport().close_requested())
++            && self.store.baseline.as_deref()
++                != serde_json::to_vec_pretty(&self.store).ok().as_deref()
++        {
++            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
++            self.save_notes();
++        }
++        if let Some(path) = self.store.conflict.clone() {
++            egui::CentralPanel::default().show(ctx,|ui|{
++                ui.heading("Review saved versions");
++                ui.label("Review notes.json and Trash before continuing. The saved local snapshot is at");
++                ui.label(path.display().to_string());
++                ui.label("Check notes-*.json beside notes.json and in Conflicts for displaced versions. Copy needed text before reloading.");
++                if ui.button("Reload current notes").clicked(){
++                    match NoteStore::load(){
++                        Ok(store)=>*self=Self::from_store(Ok(store)),
++                        Err(e)=>self.save_error=Some(format!("Cannot reload: {e}")),
++                    }
++                }
++                if let Some(e)=&self.save_error {ui.label(e);}
++            });
++            self.repaint.end_frame(ctx);
++            return;
++        }
+         if let Some(error) = &self.load_error {
+             egui::CentralPanel::default().show(ctx, |ui| {
+                 ui.label(error);
+@@ -347,7 +566,7 @@
+ 
+         let win_action = egui::TopBottomPanel::top("menu")
+             .show(ctx, |ui| {
+-                ui.set_enabled(self.pending_delete.is_none());
++                ui.set_enabled(self.pending_delete.is_none() && self.store.conflict.is_none());
+                 menu_bar(ui, |ui| {
+                     let action = window_control_buttons(ui);
+                     ui.menu_button("file", |ui| {
+@@ -405,7 +624,7 @@
+         egui::SidePanel::left("sidebar")
+             .default_width(200.0)
+             .show(ctx, |ui| {
+-                ui.set_enabled(self.pending_delete.is_none());
++                ui.set_enabled(self.pending_delete.is_none() && self.store.conflict.is_none());
+                 self.render_sidebar(ui);
+             });
+ 
+@@ -416,11 +635,16 @@
+                     .inner_margin(egui::Margin::same(8.0)),
+             )
+             .show(ctx, |ui| {
+-                ui.set_enabled(self.pending_delete.is_none());
++                ui.set_enabled(self.pending_delete.is_none() && self.store.conflict.is_none());
+                 self.render_editor(ui);
+             });
+ 
+-        if let Some(idx) = self.pending_delete {
++        if let Some(title) = self
++            .intended
++            .as_ref()
++            .filter(|_| self.pending_delete.is_some())
++            .map(|n| n.title.clone())
++        {
+             if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                 self.pending_delete = None;
+             } else {
+@@ -429,8 +653,8 @@
+                     .resizable(false)
+                     .show(ctx, |ui| {
+                         ui.set_max_width(320.0);
+-                        ui.label(format!("Move “{}” to trash?", self.store.notes[idx].title));
+-                        ui.label("Trash restores a text file in Documents. Open it in slowWrite or copy the text into a new note.");
++                        ui.label(format!("Move “{}” to trash?", title));
++                        ui.label("Restore creates a TXT file in Documents. It does not recreate the note. Open the file in slowWrite and copy the text into a new note.");
+                         ui.horizontal(|ui| {
+                             if ui.button("cancel").clicked() {
+                                 self.pending_delete = None;
+@@ -466,7 +690,9 @@
+                             ui.add_space(4.0);
+                             ui.label("features:");
+                             ui.label("  create, search, pin notes");
+-                            ui.label("  trash restores notes as TXT files in Documents");
++                            ui.label("New exports restore as TXT files in Documents. To recreate a note, copy the text into a new note.");
++                            ui.label(format!("Older TXT exports may restore to {}. Select the item in Trash to check its destination.",config_dir("slownote").display()));
++                            ui.label("Each save keeps the previous file as notes-*.json beside notes.json. Review these and Conflicts manually. Versions use disk space until removed.");
+                             ui.add_space(4.0);
+                             ui.label("storage: JSON in config directory");
+                             ui.add_space(4.0);
+@@ -499,8 +725,12 @@
+ 
+ #[test]
+ fn deleting_requires_confirmation_and_successful_archive() {
++    if !isolated_notes_test("deleting_requires_confirmation_and_successful_archive") {
++        return;
++    }
+     let mut app = SlowNoteApp::from_store(Ok(NoteStore {
+         notes: vec![Note::new()],
++        ..Default::default()
+     }));
+     app.request_delete();
+     assert_eq!(app.pending_delete, Some(0));
+@@ -543,6 +773,7 @@
+     assert_eq!(note.character_count(), 7);
+     let mut store = NoteStore {
+         notes: vec![note.clone()],
++        ..Default::default()
+     };
+     store.save().unwrap();
+     store.remove(0, trash_note).unwrap();
+@@ -558,3 +789,92 @@
+     );
+     assert!(NoteStore::load().unwrap().notes.is_empty());
+ }
++
++#[cfg(test)]
++fn isolated_notes_test(name: &str) -> bool {
++    use std::{env, process::Command};
++    if let Some(dir) = env::var_os("NOTES_FIXTURE") {
++        assert!(config_dir("slownote").starts_with(&dir) && trash::trash_dir().starts_with(&dir));
++        assert_eq!(env::var_os("HOME"), Some(dir));
++        return true;
++    }
++    let root = env::temp_dir().join(format!("notes-{}-{name}", std::process::id()));
++    fs::create_dir(&root).unwrap();
++    let result = Command::new(env::current_exe().unwrap())
++        .args(["--exact", &format!("app::{name}")])
++        .env("HOME", &root)
++        .env("NOTES_FIXTURE", &root)
++        .env("XDG_CONFIG_HOME", root.join(".config"))
++        .status()
++        .unwrap();
++    fs::remove_dir_all(root).unwrap();
++    assert!(result.success());
++    false
++}
++
++#[test]
++fn preserve_competing_versions() {
++    if !isolated_notes_test("preserve_competing_versions") {
++        return;
++    }
++    if let Ok(op) = std::env::var("NOTES_WRITER") {
++        let mut other = NoteStore::load().unwrap();
++        if op == "edit" {
++            other.notes[0].body = "other edit".into();
++            other.notes.push(Note::new());
++            other.save().unwrap();
++        } else {
++            other.remove(0, trash_note).unwrap();
++        }
++        return;
++    }
++    let write = |op: &str| {
++        assert!(std::process::Command::new(std::env::current_exe().unwrap())
++            .args(["--exact", "app::preserve_competing_versions"])
++            .env("NOTES_WRITER", op)
++            .status()
++            .unwrap()
++            .success())
++    };
++    let mut original = NoteStore::default();
++    original.notes.push(Note::new());
++    original.save().unwrap();
++    let mut app = SlowNoteApp::from_store(NoteStore::load());
++    app.request_delete();
++    let mut editing = NoteStore::load().unwrap();
++    editing.notes[0].body = "my draft".into();
++    write("edit");
++    app.confirm_delete();
++    assert!(app.store.conflict.is_some());
++    assert!(!trash::trash_dir().exists());
++    assert!(editing.save().is_err());
++    let copy = |store: &NoteStore| {
++        serde_json::from_slice::<NoteStore>(&fs::read(store.conflict.as_ref().unwrap()).unwrap())
++            .unwrap()
++    };
++    assert_eq!(copy(&editing).notes[0].body, "my draft");
++    assert_eq!(copy(&app.store).notes, original.notes);
++    let mut latest = NoteStore::load().unwrap();
++    assert_eq!(latest.notes.len(), 2);
++    assert_eq!(latest.notes[0].body, "other edit");
++    write("delete");
++    latest.notes[0].body = "late edit".into();
++    assert!(latest.save().is_err());
++    assert_eq!(copy(&latest).notes[0].body, "late edit");
++    assert_eq!(NoteStore::load().unwrap().notes.len(), 1);
++    let filename = format!("new note_{}.txt", latest.notes[0].id);
++    assert!(fs::read_to_string(trash::trash_dir().join(filename))
++        .unwrap()
++        .ends_with("other edit"));
++}
++
++#[test]
++fn graphemes_stay_together() {
++    let mut n = Note::new();
++    for text in ["é", "e\u{301}", "👩‍💻", "🇦🇹", "👨‍👩‍👧‍👦"] {
++        n.body = text.into();
++        assert_eq!(n.character_count(), 1);
++        n.body = format!("{}{text}x", "a".repeat(59));
++        assert!(n.preview().ends_with(&format!("{text}...")));
++    }
++}
+diff --git a/slowview/src/app.rs b/slowview/src/app.rs
+--- a/slowview/src/app.rs
++++ b/slowview/src/app.rs
+@@ -22,7 +22,7 @@
+     Info,
+     About,
+     Shortcuts,
+-    Trash(PathBuf),
++    Trash(trash::Candidate),
+ }
+ 
+ /// Content that can be viewed
+@@ -72,7 +72,8 @@
+     /// Scroll offset for centering (relative to center, 0.5 = centered)
+     scroll_center: Vec2,
+     /// Undo stack for file operations
+-    undo_stack: Vec<PathBuf>,
++    undo_stack: Vec<trash::Receipt>,
++    opened: Option<trash::Candidate>,
+     /// Fullscreen mode
+     fullscreen: bool,
+     /// Show menu bar temporarily in fullscreen when cursor near top
+@@ -112,6 +113,7 @@
+             prev_zoom: 1.0,
+             scroll_center: Vec2::new(0.5, 0.5),
+             undo_stack: Vec::new(),
++            opened: None,
+             fullscreen: false,
+             fullscreen_menu_visible: false,
+             fullscreen_menu_sticky: false,
+@@ -133,6 +135,7 @@
+     }
+ 
+     fn open_file(&mut self, path: PathBuf) {
++        self.opened = trash::Candidate::capture(&path).ok();
+         self.zoom = 1.0;
+         self.prev_zoom = 1.0;
+         self.scroll_center = Vec2::new(0.5, 0.5);
+@@ -369,23 +372,29 @@
+ 
+     fn request_trash(&mut self) {
+         if self.dialog.is_none() {
+-            self.dialog = self.current_path().cloned().map(Dialog::Trash);
++            if let Some(path) = self.current_path() {
++                if let Some(item) = self.opened.as_ref().filter(|item| item.path() == path) {
++                    self.dialog = Some(Dialog::Trash(item.clone()));
++                } else {
++                    self.error = Some("Reopen this file before moving it to Trash.".into());
++                }
++            }
+         }
+     }
+ 
+     fn confirm_trash(&mut self) {
+-        let Some(Dialog::Trash(path)) = &self.dialog else { return };
+-        let path = path.clone();
++        let Some(Dialog::Trash(item)) = &self.dialog else { return };
++        let item = item.clone();
+         self.dialog = None;
+-        if self.current_path() != Some(&path) {
+-            return;
+-        }
+-        if let Err(err) = trash::move_to_trash(&path) {
+-            self.error = Some(format!("could not move to trash: {err}"));
+-            return;
+-        }
+-        self.siblings.retain(|p| p != &path);
+-        self.undo_stack.push(path);
++        if self.current_path().map(PathBuf::as_path) != Some(item.path()) { return; }
++        match item.commit() {
++            Ok(receipt) => self.undo_stack.push(receipt),
++            Err(err) => {
++                self.error = Some(format!("Trash: {err}"));
++                return;
++            }
++        }
++        self.siblings.retain(|p| p != item.path());
+         self.current_index = self.current_index.min(self.siblings.len().saturating_sub(1));
+         if let Some(next) = self.siblings.get(self.current_index) {
+             self.open_file(next.clone());
+@@ -399,13 +408,21 @@
+ 
+     fn undo_last(&mut self) {
+         if self.dialog.is_some() { return; }
+-        let Some(path) = self.undo_stack.last().cloned() else { return };
+-        if let Err(err) = trash::restore_from_trash(&path) {
+-            self.error = Some(format!("could not restore: {err}"));
++        let Some(receipt) = self.undo_stack.last().cloned() else { return };
++        if let Err(err) = receipt.restore() {
++            if matches!(receipt.retired(), Ok(true)) {
++                self.undo_stack.pop();
++                self.error = Some(format!(
++                    "{err} Check {} and Trash. This Undo entry is retired.",
++                    receipt.original.display()
++                ));
++                return;
++            }
++            self.error = Some(format!("Restore: {err}"));
+             return;
+         }
+         self.undo_stack.pop();
+-        self.open_file(path);
++        self.open_file(receipt.original);
+     }
+ 
+     fn handle_keyboard(&mut self, ctx: &Context) {
+@@ -894,7 +911,7 @@
+ 
+     fn render_trash_confirmation(&mut self, ctx: &Context) {
+         let Some(Dialog::Trash(path)) = &self.dialog else { return };
+-        let name = path.file_name().unwrap_or_default().to_string_lossy();
++        let name = path.path().file_name().unwrap_or_default().to_string_lossy();
+         let mut confirm = false;
+         let mut cancel = false;
+         egui::Window::new("move to trash")
+@@ -903,6 +920,7 @@
+             .resizable(false)
+             .show(ctx, |ui| {
+                 ui.label(format!("Move “{name}” to trash?"));
++                ui.label("Cross-volume moves keep a SlowOS-recovery-* file in the source folder. Review it manually.");
+                 ui.horizontal(|ui| {
+                     cancel = ui.button("cancel").clicked();
+                     confirm = ui.button("move to trash").clicked();
+@@ -1357,5 +1375,13 @@
+         assert!(app.current.is_some());
+         app.open_picker();
+         assert!(app.file_browser.entries.iter().any(|entry| entry.path == path));
++        app.dialog = None;
++        app.request_trash();
++        fs::rename(&path,pictures.join("saved.png")).unwrap();
++        fs::write(&path,b"replacement").unwrap();
++        app.confirm_trash();
++        assert_eq!(fs::read(&path).unwrap(),b"replacement");
++        assert!(app.undo_stack.is_empty());
++        assert!(app.error.is_some());
+     }
+ }
+diff --git a/trash/src/app.rs b/trash/src/app.rs
+--- a/trash/src/app.rs
++++ b/trash/src/app.rs
+@@ -47,19 +47,23 @@
+     selected: Option<usize>,
+     show_about: bool,
+     show_confirm_empty: bool,
+-    show_confirm_delete: bool,
++    pending_delete: Option<super::TrashEntry>,
+     message: Option<String>,
+     repaint: RepaintController,
+ }
+ 
+ impl TrashApp {
+     pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
++        Self::from_disk()
++    }
++
++    fn from_disk() -> Self {
+         let mut app = Self {
+             manifest: TrashManifest::default(),
+             selected: None,
+             show_about: false,
+             show_confirm_empty: false,
+-            show_confirm_delete: false,
++            pending_delete: None,
+             message: None,
+             repaint: RepaintController::new(),
+         };
+@@ -75,7 +79,10 @@
+                 self.manifest = current;
+                 None
+             }
+-            Err(e) => Some(format!("refresh failed: {e}")),
++            Err(e) => {
++                self.manifest = TrashManifest::default();
++                Some(format!("refresh failed: {e}"))
++            }
+         };
+     }
+ 
+@@ -83,12 +90,20 @@
+         let dir = trash_dir();
+         let result = (|| {
+             let _guard = lock(&dir)?;
+-            let current = TrashManifest::load(&dir)?;
++            let current = TrashManifest::load(&dir)
++                .inspect_err(|_| self.manifest = TrashManifest::default())?;
+             if current != self.manifest {
+                 self.manifest = current;
+                 return Ok("trash changed; review before retrying".into());
+             }
+-            action(&mut self.manifest, &dir)
++            let result = action(&mut self.manifest, &dir);
++            if let Err(error) = &result {
++                self.manifest = TrashManifest::load(&dir).map_err(|reload| {
++                    self.manifest = TrashManifest::default();
++                    io::Error::other(format!("{error} Refresh failed. {reload}"))
++                })?;
++            }
++            result
+         })();
+         self.selected = None;
+         self.message = Some(result.unwrap_or_else(|e| format!("trash error: {e}")));
+@@ -105,7 +120,14 @@
+     }
+ 
+     fn delete_selected_permanently(&mut self) {
++        let Some(expected) = self.pending_delete.take() else {
++            return;
++        };
+         if let Some(idx) = self.selected {
++            if self.manifest.entries.get(idx) != Some(&expected) {
++                self.message = Some("Selection changed. Review before retrying.".into());
++                return;
++            }
+             self.change(|manifest, dir| {
+                 manifest.delete(idx)?;
+                 manifest.save(dir)?;
+@@ -116,9 +138,21 @@
+ 
+     fn empty_trash(&mut self) {
+         self.change(|manifest, dir| {
++            if manifest
++                .entries
++                .iter()
++                .any(|e| e.incomplete || e.seal.is_none())
++                || manifest.unlisted > 0
++            {
++                return Err(io::Error::other(
++                    "Review legacy, unverified or unlisted items before emptying Trash.",
++                ));
++            }
+             while let Some(idx) = manifest.entries.len().checked_sub(1) {
+                 if let Err(error) = manifest.delete(idx) {
+-                    manifest.save(dir)?;
++                    if let Err(save) = manifest.save(dir) {
++                        return Err(io::Error::other(format!("{error} Trash index update failed. {save}")));
++                    }
+                     return Err(error);
+                 }
+             }
+@@ -128,7 +162,11 @@
+     }
+ 
+     fn total_size(&self) -> u64 {
+-        self.manifest.entries.iter().map(|e| e.size).sum()
++        self.manifest
++            .entries
++            .iter()
++            .filter(|e| !e.incomplete)
++            .fold(0u64, |total, e| total.saturating_add(e.size))
+     }
+ 
+     fn format_size(bytes: u64) -> String {
+@@ -145,7 +183,7 @@
+         }
+         slowcore::theme::consume_special_keys(ctx);
+         // A confirmation must refer to the same selection until dismissed.
+-        let confirming = self.show_confirm_delete || self.show_confirm_empty;
++        let confirming = self.pending_delete.is_some() || self.show_confirm_empty;
+         ctx.input(|i| {
+             if confirming || self.show_about {
+                 return;
+@@ -154,8 +192,15 @@
+                 self.restore_selected();
+             }
+             if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
+-                if self.selected.is_some() {
+-                    self.show_confirm_delete = true;
++                if self
++                    .selected
++                    .and_then(|i| self.manifest.entries.get(i))
++                    .is_some_and(|e| !e.incomplete && e.seal.is_some())
++                {
++                    self.pending_delete = self
++                        .selected
++                        .and_then(|i| self.manifest.entries.get(i))
++                        .cloned();
+                     return;
+                 }
+             }
+@@ -176,7 +221,7 @@
+         // Menu bar
+         let win_action = egui::TopBottomPanel::top("menu")
+             .show(ctx, |ui| {
+-                ui.set_enabled(!confirming);
++                ui.set_enabled(self.pending_delete.is_none() && !self.show_confirm_empty);
+                 menu_bar(ui, |ui| {
+                     let action = window_control_buttons(ui);
+                     ui.menu_button("file", |ui| {
+@@ -215,9 +260,12 @@
+ 
+         // Toolbar
+         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+-            ui.set_enabled(!confirming);
++            ui.set_enabled(self.pending_delete.is_none() && !self.show_confirm_empty);
+             ui.horizontal_wrapped(|ui| {
+-                let has_sel = self.selected.is_some();
++                let has_sel = self
++                    .selected
++                    .and_then(|i| self.manifest.entries.get(i))
++                    .is_some_and(|e| !e.incomplete);
+                 if ui
+                     .add_enabled(has_sel, egui::Button::new("restore"))
+                     .clicked()
+@@ -225,10 +273,19 @@
+                     self.restore_selected();
+                 }
+                 if ui
+-                    .add_enabled(has_sel, egui::Button::new("delete permanently"))
++                    .add_enabled(
++                        has_sel
++                            && self
++                                .selected
++                                .is_some_and(|i| self.manifest.entries[i].seal.is_some()),
++                        egui::Button::new("delete permanently"),
++                    )
+                     .clicked()
+                 {
+-                    self.show_confirm_delete = true;
++                    self.pending_delete = self
++                        .selected
++                        .and_then(|i| self.manifest.entries.get(i))
++                        .cloned();
+                 }
+                 ui.separator();
+                 if ui
+@@ -251,6 +308,16 @@
+             let count = self.manifest.entries.len();
+             let size = Self::format_size(self.total_size());
+             let msg = self.message.as_deref().unwrap_or("");
++            if let Some(e) = self.selected.and_then(|i| self.manifest.entries.get(i)) {
++                if e.incomplete {
++                    ui.label("Changed or unverified. Restore and deletion disabled. Inspect both locations.");
++                } else {
++                    if e.seal.is_none() {
++                        ui.label("Legacy item. Verify the file manually before restoring. Permanent deletion disabled.");
++                    }
++                    ui.label(format!("Restore to {}", e.original_path.display()));
++                }
++            }
+             status_bar(ui, &format!("{} items  |  {}  {}", count, size, msg));
+         });
+ 
+@@ -262,11 +329,19 @@
+                     .inner_margin(egui::Margin::same(4.0)),
+             )
+             .show(ctx, |ui| {
+-                ui.set_enabled(!confirming);
++                ui.set_enabled(self.pending_delete.is_none() && !self.show_confirm_empty);
++                if self.manifest.unlisted > 0 || self.manifest.entries.iter().any(|e| e.incomplete)
++                {
++                    ui.label(format!(
++                        "{} unlisted. Check unverified or unlisted files manually in {}",
++                        self.manifest.unlisted,
++                        trash_dir().display()
++                    ));
++                }
+                 if self.manifest.entries.is_empty() {
+                     ui.vertical_centered(|ui| {
+                         ui.add_space(60.0);
+-                        ui.label("trash is empty");
++                        ui.label("No indexed items to show");
+                     });
+                 } else {
+                     egui::ScrollArea::vertical().show(ui, |ui| {
+@@ -304,14 +379,18 @@
+                             if response.clicked() {
+                                 clicked_idx = Some(idx);
+                             }
+-                            if response.double_clicked() {
++                            if response.double_clicked() && !entry.incomplete {
+                                 restore_idx = Some(idx);
+                             }
+ 
+                             let painter = ui.painter();
+                             painter.rect_filled(rect, 0.0, bg);
+ 
+-                            let size = Self::format_size(entry.size);
++                            let size = if entry.incomplete {
++                                "unverified".into()
++                            } else {
++                                Self::format_size(entry.size)
++                            };
+                             draw_row(
+                                 ui,
+                                 rect,
+@@ -338,8 +417,8 @@
+         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+             if self.show_confirm_empty {
+                 self.show_confirm_empty = false;
+-            } else if self.show_confirm_delete {
+-                self.show_confirm_delete = false;
++            } else if self.pending_delete.is_some() {
++                self.pending_delete = None;
+             }
+         }
+ 
+@@ -349,7 +428,10 @@
+                 .collapsible(false)
+                 .resizable(false)
+                 .show(ctx, |ui| {
+-                    ui.label("permanently delete all items in trash?");
++                    ui.label(format!(
++                        "Permanently delete all {} indexed items?",
++                        self.manifest.entries.len()
++                    ));
+                     ui.label("this cannot be undone.");
+                     ui.add_space(8.0);
+                     ui.horizontal(|ui| {
+@@ -368,10 +450,10 @@
+         }
+ 
+         // Confirm single delete dialog
+-        if self.show_confirm_delete {
++        if self.pending_delete.is_some() {
+             let name = self
+-                .selected
+-                .and_then(|i| self.manifest.entries.get(i))
++                .pending_delete
++                .as_ref()
+                 .map(|e| e.original_name.clone())
+                 .unwrap_or_default();
+             let resp = egui::Window::new("delete permanently")
+@@ -383,11 +465,11 @@
+                     ui.add_space(8.0);
+                     ui.horizontal(|ui| {
+                         if ui.button("cancel").clicked() {
+-                            self.show_confirm_delete = false;
++                            self.pending_delete = None;
+                         }
+                         if ui.button("delete").clicked() {
+                             self.delete_selected_permanently();
+-                            self.show_confirm_delete = false;
++                            self.pending_delete = None;
+                         }
+                     });
+                 });
+@@ -421,9 +503,12 @@
+                             ui.label("features:");
+                             ui.label("  view deleted items");
+                             ui.label("  restore or permanently delete");
++                            ui.label("Cross-volume restores leave a SlowOS-recovery-* file in Trash. Inspect it manually before emptying Trash.");
+                             ui.label("  empty all trash");
+                             ui.add_space(4.0);
+-                            ui.label("location: ~/.local/share/Trash");
++                            ui.label(format!("Trash folder: {}",trash_dir().display()));
++                            ui.label("Note exports restore as TXT files, not notes. Older exports may return to the slowNotes data folder. Hover over an item to see its destination.");
++                            ui.label(format!("Older notes: {}",slowcore::storage::config_dir("slownote").display()));
+                             ui.add_space(4.0);
+                             ui.label("frameworks:");
+                             ui.label("  egui/eframe (MIT), chrono (MIT)");
+@@ -484,3 +569,54 @@
+         assert!(clips[1].right() <= clips[2].left());
+     }
+ }
++
++#[test]
++fn confirmations_and_undo_follow_one_version() -> io::Result<()> {
++    use super::Candidate;
++    use std::{env, fs, process::Command};
++    let Some(root) = env::var_os("TRASH_VERSION_FIXTURE").map(std::path::PathBuf::from) else {
++        let root = env::temp_dir().join(super::unique());
++        fs::create_dir(&root)?;
++        let status = Command::new(env::current_exe()?)
++            .args(["--exact", "app::confirmations_and_undo_follow_one_version"])
++            .env("HOME", &root)
++            .env("XDG_CONFIG_HOME", root.join(".config"))
++            .env("TRASH_VERSION_FIXTURE", &root)
++            .status()?;
++        fs::remove_dir_all(root)?;
++        assert!(status.success());
++        return Ok(());
++    };
++    assert!(trash_dir().starts_with(&root));
++    let path = root.join("example.txt");
++    fs::write(&path, "OLD")?;
++    let first = Candidate::capture(&path)?.commit()?;
++    let mut window = TrashApp::from_disk();
++    window.selected = Some(0);
++    window.pending_delete = window.manifest.entries.first().cloned();
++    first.restore()?;
++    fs::rename(&path, root.join("saved"))?;
++    fs::write(&path, "NEW")?;
++    let second = Candidate::capture(&path)?.commit()?;
++    window.delete_selected_permanently();
++    assert_eq!(
++        window.message.as_deref(),
++        Some("trash changed; review before retrying")
++    );
++    assert!(first.restore().is_err());
++    second.restore()?;
++    assert_eq!(fs::read(&path)?, b"NEW");
++    assert_eq!(fs::read(root.join("saved"))?, b"OLD");
++    let folder = root.join("folder");
++    fs::create_dir(&folder)?;
++    fs::write(folder.join("file"), "test")?;
++    Candidate::capture(&folder)?.commit()?;
++    window.refresh();
++    window.selected = Some(0);
++    window.pending_delete = window.manifest.entries.first().cloned();
++    window.delete_selected_permanently();
++    window.refresh();
++    assert!(window.manifest.entries.is_empty());
++    assert_eq!(window.manifest.unlisted, 0);
++    Ok(())
++}
+diff --git a/trash/src/lib.rs b/trash/src/lib.rs
+--- a/trash/src/lib.rs
++++ b/trash/src/lib.rs
+@@ -5,7 +5,7 @@
+ use chrono::Local;
+ use io::ErrorKind;
+ use serde::{Deserialize, Serialize};
+-use slowcore::storage::{atomic_write, config_dir, rename_noreplace};
++use slowcore::storage::{config_dir, durable_write, rename_noreplace};
+ use std::{
+     fs, io,
+     path::{Path, PathBuf},
+@@ -17,6 +17,18 @@
+ 
+ #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+ struct TrashEntry {
++    #[serde(default)]
++    generation: String,
++    // Missing on legacy records. A generation without a seal is an
++    // interrupted insertion and must never authorize a restore or deletion.
++    #[serde(default)]
++    seal: Option<Identity>,
++    #[serde(default)]
++    parent: Option<Parent>,
++    #[serde(skip)]
++    observed: Option<Identity>,
++    #[serde(skip)]
++    incomplete: bool,
+     original_name: String,
+     original_path: PathBuf,
+     trash_path: PathBuf,
+@@ -27,15 +39,17 @@
+ #[derive(Serialize, Deserialize, Default, PartialEq)]
+ struct TrashManifest {
+     entries: Vec<TrashEntry>,
++    #[serde(skip)]
++    unlisted: usize,
+ }
+ 
+ impl TrashManifest {
+     fn load(dir: &Path) -> io::Result<Self> {
+-        let bytes = match fs::read(dir.join("manifest.json")) {
+-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+-            result => result?,
++        let mut manifest: Self = match fs::read(dir.join("manifest.json")) {
++            Ok(bytes) => serde_json::from_slice(&bytes)?,
++            Err(e) if e.kind() == ErrorKind::NotFound => Self::default(),
++            Err(e) => return Err(e),
+         };
+-        let mut manifest: Self = serde_json::from_slice(&bytes)?;
+         for entry in &manifest.entries {
+             if entry.trash_path.parent() != Some(dir) || reserved(&entry.trash_path) {
+                 return Err(io::Error::new(
+@@ -44,17 +58,48 @@
+                 ));
+             }
+         }
+-        // A failed or interrupted move can leave a pending record. Keep
+-        // inaccessible items and dangling symlinks, drop only confirmed absences.
+-        manifest.entries.retain(|e| {
+-            !matches!(fs::symlink_metadata(&e.trash_path),
+-            Err(err) if err.kind() == ErrorKind::NotFound)
+-        });
++        // A pending record without a published file is never a restore candidate.
++        // Keep older short copies visible but disable operations on them.
++        for e in &mut manifest.entries {
++            match fs::symlink_metadata(&e.trash_path) {
++                Ok(meta) => {
++                    e.incomplete = meta.is_file() && meta.len() != e.size;
++                    let current = Identity::read(&e.trash_path)?;
++                    e.incomplete |= match &e.seal {
++                        Some(expected) => expected != &current,
++                        None => !e.generation.is_empty(),
++                    };
++                    if e.generation.is_empty() && e.parent.is_none() {
++                        // Legacy exports have no historical parent identity.
++                        // At least bind the destination seen in this listing.
++                        e.parent = e.original_path.parent().map(Parent::capture).transpose()?;
++                    }
++                    e.observed = Some(current);
++                }
++                Err(err) if err.kind() == ErrorKind::NotFound => continue,
++                Err(err) => return Err(err),
++            }
++        }
++        manifest.entries.retain(|e| e.observed.is_some());
++        let mut paths = std::collections::HashSet::new();
++        for e in &manifest.entries {
++            if !paths.insert(&e.trash_path) {
++                return Err(io::Error::other(
++                    "duplicate Trash record; review files manually",
++                ));
++            }
++        }
++        for file in fs::read_dir(dir)? {
++            let path = file?.path();
++            if !reserved(&path) && !paths.contains(&path) {
++                manifest.unlisted += 1;
++            }
++        }
+         Ok(manifest)
+     }
+ 
+     fn save(&self, dir: &Path) -> io::Result<()> {
+-        atomic_write(
++        durable_write(
+             &dir.join("manifest.json"),
+             &serde_json::to_vec_pretty(self)?,
+         )
+@@ -62,12 +107,30 @@
+ 
+     fn restore(&mut self, dir: &Path, idx: usize) -> io::Result<()> {
+         let entry = &self.entries[idx];
++        entry.check()?;
+         if let Some(parent) = entry.original_path.parent() {
++            if let Some(expected) = &entry.parent {
++                expected.check(parent)?;
++            }
+             fs::create_dir_all(parent)?;
+-        }
+-        transfer(&entry.trash_path, &entry.original_path)?;
++            if let Some(expected) = &entry.parent {
++                expected.check(parent)?;
++            }
++            entry.check()?;
++        }
++        transfer_checked(
++            &entry.trash_path,
++            &entry.original_path,
++            entry.observed.as_ref().ok_or_else(changed)?,
++        )?;
++        let restored = entry.original_path.clone();
+         self.entries.remove(idx);
+-        self.save(dir)
++        self.save(dir).map_err(|e| {
++            io::Error::other(format!(
++                "File restored at {}. Index update failed. Refresh Trash. {e}",
++                restored.display()
++            ))
++        })
+     }
+ 
+     fn undo(&mut self, dir: &Path, original: &Path) -> io::Result<()> {
+@@ -80,14 +143,28 @@
+     }
+ 
+     fn delete(&mut self, idx: usize) -> io::Result<()> {
++        self.entries[idx].check()?;
++        if self.entries[idx].seal.is_none() {
++            return Err(io::Error::other(
++                "Legacy item lacks original identity. Restore or inspect it manually.",
++            ));
++        }
+         let path = &self.entries[idx].trash_path;
+-        if fs::symlink_metadata(path)?.is_dir() {
+-            fs::remove_dir_all(path)?;
+-        } else {
+-            fs::remove_file(path)?;
+-        }
+-        self.entries.remove(idx);
+-        Ok(())
++        let mut plan = DeletionPlan::prepare(path, self.entries[idx].observed.as_ref().ok_or_else(changed)?)?;
++        self.entries[idx].check()?;
++        // Quarantine first. A last-moment replacement must not be unlinked
++        // merely because it occupied the selected name.
++        let retired = path.with_file_name(format!(".removing-{}", unique()));
++        rename_noreplace(path, &retired)?;
++        let item = self.entries.remove(idx);
++        let expected = item.observed.as_ref().ok_or_else(changed)?;
++        expected.remove_confirmed(&retired, &mut plan).map_err(|err| {
++            self.unlisted += 1;
++            io::Error::other(format!(
++                "Deletion incomplete. Check {}. {err}",
++                retired.display()
++            ))
++        })
+     }
+ }
+ 
+@@ -109,32 +186,579 @@
+     })
+ }
+ 
++// Anchor the nearest existing directory even for first-time Documents exports.
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++struct Parent {
++    anchor: PathBuf,
++    resolved: PathBuf,
++    destination: PathBuf,
++    #[cfg(unix)]
++    object: (u64, u64),
++}
++impl Parent {
++    fn capture(parent: &Path) -> io::Result<Self> {
++        let path = std::path::absolute(parent.join("."))?;
++        let mut anchor = path.as_path();
++        loop {
++            match fs::symlink_metadata(anchor) {
++                Ok(_) => break,
++                Err(e) if e.kind() == ErrorKind::NotFound => anchor = anchor.parent().ok_or(e)?,
++                Err(e) => return Err(e),
++            }
++        }
++        let resolved = anchor.canonicalize()?;
++        let meta = fs::metadata(&resolved)?;
++        if !meta.is_dir() {
++            return Err(changed());
++        }
++        #[cfg(unix)]
++        use std::os::unix::fs::MetadataExt;
++        Ok(Self {
++            anchor: anchor.to_owned(),
++            destination: resolved.join(path.strip_prefix(anchor).map_err(|_| changed())?),
++            resolved,
++            #[cfg(unix)]
++            object: (meta.dev(), meta.ino()),
++        })
++    }
++    fn check(&self, parent: &Path) -> io::Result<()> {
++        if self.anchor.canonicalize()? != self.resolved
++            || Self::capture(parent)?.destination != self.destination
++        {
++            return Err(changed());
++        }
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::MetadataExt;
++            let m = fs::metadata(&self.anchor)?;
++            if (m.dev(), m.ino()) != self.object {
++                return Err(changed());
++            }
++        }
++        Ok(())
++    }
++}
++
++#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
++struct Identity {
++    children: Vec<(String, Identity)>,
++    #[cfg(unix)]
++    unix: (u64, u64, i64, i64),
++    length: u64,
++    modified: std::time::SystemTime,
++}
++// Snapshot bytes in traversal order before moving anything. One unlinked
++// scratch file bounds RAM and descriptor use even for large directory trees.
++// A rename can hide a concurrent edit's ctime, even on a precise filesystem.
++struct DeletionPlan {
++    bytes: fs::File,
++    #[cfg(unix)]
++    links: std::collections::HashMap<(u64, u64), (i64, i64)>,
++}
++
++impl DeletionPlan {
++    fn prepare(path: &Path, expected: &Identity) -> io::Result<Self> {
++        use io::Seek;
++        let scratch = path.with_file_name(format!(".deletion-{}", unique()));
++        let mut options = fs::OpenOptions::new();
++        options.read(true).write(true).create_new(true);
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::OpenOptionsExt;
++            options.mode(0o600);
++        }
++        let mut bytes = options.open(&scratch)?;
++        if Identity::from_meta(&bytes.metadata()?)? != Identity::read(&scratch)? {
++            return Err(changed());
++        }
++        fs::remove_file(&scratch)?;
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::MetadataExt;
++            if bytes.metadata()?.nlink() != 0 {
++                return Err(changed());
++            }
++        }
++        Self::capture(path, expected, &mut bytes)?;
++        bytes.rewind()?;
++        Ok(Self {
++            bytes,
++            #[cfg(unix)]
++            links: Default::default(),
++        })
++    }
++
++    fn capture(path: &Path, expected: &Identity, bytes: &mut fs::File) -> io::Result<()> {
++        use io::Read;
++        let meta = fs::symlink_metadata(path)?;
++        if meta.is_dir() {
++            for (name, child) in &expected.children {
++                Self::capture(&path.join(name), child, bytes)?;
++            }
++        } else if meta.is_file() {
++            let input = fs::File::open(path)?;
++            if Identity::from_meta(&input.metadata()?)? != *expected
++                || io::copy(&mut (&input).take(expected.length), bytes)? != expected.length
++                || Identity::from_meta(&input.metadata()?)? != *expected
++            {
++                return Err(changed());
++            }
++        } else if !meta.is_symlink() {
++            return Err(io::Error::other("Inspect special file manually before deletion"));
++        }
++        Ok(())
++    }
++
++    // A prior unlink in this same tree changes all remaining aliases.
++    // Accept only the ctime read back from the still-open inode. Every
++    // alias must also match its own preflight bytes before removal.
++    fn update_links(&self, expected: &mut Identity) {
++        #[cfg(unix)]
++        if let Some(&(seconds, nanos)) = self.links.get(&(expected.unix.0, expected.unix.1)) {
++            expected.unix.2 = seconds;
++            expected.unix.3 = nanos;
++        }
++        for (_, child) in &mut expected.children {
++            self.update_links(child);
++        }
++    }
++
++    fn remove_leaf(&mut self, path: &Path, expected: &Identity) -> io::Result<()> {
++        let meta = fs::symlink_metadata(path)?;
++        if meta.is_symlink() {
++            expected.verify_move(path)?;
++            return fs::remove_file(path);
++        }
++        if !meta.is_file() {
++            return Err(changed());
++        }
++        use io::Seek;
++        let offset = self.bytes.stream_position()?;
++        let mut file = fs::File::open(path)?;
++        let current = Identity::from_meta(&file.metadata()?)?;
++        expected.verify_move(path)?;
++        compare_bytes(&mut self.bytes, &mut file, expected.length)?;
++        if Identity::read(path)? != current {
++            return Err(changed());
++        }
++        fs::remove_file(path)?;
++        // A descriptor can still observe a write between comparison and
++        // unlink. Preserve the latest readable bytes if this check fails.
++        // This cannot protect writes after our final observation.
++        let recheck = (|| -> io::Result<()> {
++            let after = Identity::from_meta(&file.metadata()?)?;
++            if after.length != current.length || after.modified != current.modified {
++                return Err(changed());
++            }
++            file.rewind()?;
++            self.bytes.seek(io::SeekFrom::Start(offset))?;
++            compare_bytes(&mut self.bytes, &mut file, expected.length)?;
++            if Identity::from_meta(&file.metadata()?)? != after {
++                return Err(changed());
++            }
++            Ok(())
++        })();
++        if let Err(error) = recheck {
++            // A racing arrival must neither be overwritten nor prevent
++            // recovery under a fresh name. Bound retries under contention.
++            let mut recovery = path.with_file_name(format!("SlowOS-recovery-{}", unique()));
++            let mut attempts = 0;
++            let saved = loop {
++                attempts += 1;
++                let result = publish_checked(&recovery, |out| {
++                    use io::Read;
++                    file.rewind()?;
++                    let snapshot = Identity::from_meta(&file.metadata()?)?;
++                    if io::copy(&mut (&file).take(snapshot.length), out)? != snapshot.length
++                        || Identity::from_meta(&file.metadata()?)? != snapshot
++                    {
++                        return Err(changed());
++                    }
++                    Ok(())
++                });
++                if attempts >= 4 || !matches!(&result, Err(e) if e.kind() == ErrorKind::AlreadyExists) {
++                    break result;
++                }
++                recovery = path.with_file_name(format!("SlowOS-recovery-{}", unique()));
++            };
++            let status = match saved {
++                Ok(_) => "Saved a recovery copy".to_owned(),
++                Err(e) => format!("Recovery copy unconfirmed ({e}). Check for a file"),
++            };
++            return Err(io::Error::other(format!(
++                "Late change or read failure after unlink. {status} at {}. {error}",
++                recovery.display()
++            )));
++        }
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::MetadataExt;
++            let after = file.metadata()?;
++            if after.nlink() > 0 {
++                self.links.insert((after.dev(), after.ino()), (after.ctime(), after.ctime_nsec()));
++            }
++        }
++        Ok(())
++    }
++}
++
++impl Identity {
++    fn from_meta(m: &fs::Metadata) -> io::Result<Self> {
++        #[cfg(unix)]
++        use std::os::unix::fs::MetadataExt;
++        Ok(Self {
++            children: Vec::new(),
++            #[cfg(unix)]
++            unix: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
++            length: m.len(),
++            modified: m.modified()?,
++        })
++    }
++    fn read(p: &Path) -> io::Result<Self> {
++        Self::tree(p, 0)
++    }
++    fn tree(p: &Path, depth: usize) -> io::Result<Self> {
++        // Bound recursion below the manifest JSON reader's nesting limit.
++        if depth > 32 {
++            return Err(io::Error::other("Folder too deep to verify safely"));
++        }
++        let meta = fs::symlink_metadata(p)?;
++        let mut id = Self::from_meta(&meta)?;
++        if meta.is_dir() {
++            let mut children = Vec::new();
++            for child in fs::read_dir(p)? {
++                let child = child?;
++                let name = child
++                    .file_name()
++                    .into_string()
++                    .map_err(|_| io::Error::other("Cannot index non-UTF8 name"))?;
++                children.push((name, Self::tree(&child.path(), depth + 1)?));
++            }
++            if id != Self::from_meta(&fs::symlink_metadata(p)?)? {
++                return Err(changed());
++            }
++            children.sort_by(|a, b| a.0.cmp(&b.0));
++            id.children = children;
++        }
++        Ok(id)
++    }
++    // Never recursively enumerate and delete whatever happens to be present.
++    // Each child must still match the confirmation before and after retirement.
++    fn remove_confirmed(&self, retired: &Path, plan: &mut DeletionPlan) -> io::Result<()> {
++        self.verify_move(retired)?;
++        if !fs::symlink_metadata(retired)?.is_dir() {
++            return plan.remove_leaf(retired, self);
++        }
++        for (name, expected) in &self.children {
++            let child = retired.join(name);
++            let mut expected = expected.clone();
++            plan.update_links(&mut expected);
++            if Self::read(&child)? != expected {
++                return Err(changed());
++            }
++            let isolated = retired.join(format!(".removing-{}", unique()));
++            rename_noreplace(&child, &isolated)?;
++            expected.remove_confirmed(&isolated, plan).map_err(|err| {
++                io::Error::other(format!("Inspect {} for {name}. {err}", isolated.display()))
++            })?;
++        }
++        // An unexpected addition, even after the final check, prevents rmdir.
++        fs::remove_dir(retired)
++    }
++
++    fn verify_move(&self, p: &Path) -> io::Result<()> {
++        let mut actual = Self::read(p)?;
++        // Renaming updates only the root's change time.
++        #[cfg(unix)]
++        {
++            actual.unix.2 = self.unix.2;
++            actual.unix.3 = self.unix.3;
++        }
++        if &actual != self {
++            return Err(changed());
++        }
++        Ok(())
++    }
++}
++impl TrashEntry {
++    fn check(&self) -> io::Result<()> {
++        if self.incomplete {
++            return Err(io::Error::other(
++                "Unverified Trash item. Check the original and Trash folder manually.",
++            ));
++        }
++        if self.observed.as_ref() != Some(&Identity::read(&self.trash_path)?) {
++            return Err(changed());
++        }
++        Ok(())
++    }
++}
++fn changed() -> io::Error {
++    io::Error::other("Item changed. Refresh and review before retrying.")
++}
++fn unique() -> String {
++    use std::sync::atomic::{AtomicU64, Ordering};
++    static NEXT: AtomicU64 = AtomicU64::new(0);
++    format!(
++        "{}-{}-{}",
++        std::process::id(),
++        Local::now().timestamp_nanos_opt().unwrap_or_default(),
++        NEXT.fetch_add(1, Ordering::Relaxed)
++    )
++}
++
++// Stage in the destination directory. Only a complete, synced copy is published.
++#[cfg(test)]
++fn publish(to: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
++    publish_checked(to, write).map(drop)
++}
++fn publish_checked(
++    to: &Path,
++    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
++) -> io::Result<Identity> {
++    let tmp = to.with_file_name(format!(".slowos-{}.part", unique()));
++    let mut opts = fs::OpenOptions::new();
++    opts.create_new(true).write(true);
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::OpenOptionsExt;
++        opts.mode(0o600);
++    }
++    let mut f = opts.open(&tmp)?;
++    let result = (|| {
++        write(&mut f)?;
++        f.sync_all()?;
++        let staged = Identity::from_meta(&f.metadata()?)?;
++        rename_noreplace(&tmp, to)?;
++        #[cfg(unix)]
++        if let Some(parent) = to.parent().filter(|p| !p.as_os_str().is_empty()) {
++            fs::File::open(parent)?.sync_all()?;
++        }
++        staged.verify_move(to)?;
++        let published = Identity::from_meta(&f.metadata()?)?;
++        if Identity::read(to)? != published {
++            return Err(changed());
++        }
++        Ok(published)
++    })();
++    if result.is_err()
++        && Identity::read(&tmp).ok().is_some_and(|id| {
++            f.metadata()
++                .and_then(|m| Identity::from_meta(&m))
++                .is_ok_and(|open| open == id)
++        })
++    {
++        let _ = fs::remove_file(tmp);
++    }
++    result
++}
++#[cfg(test)]
++fn copy_across(from: &Path, to: &Path) -> io::Result<()> {
++    copy_checked(from, to, Identity::read(from)?).map(drop)
++}
++fn sync_parent(path: &Path) -> io::Result<()> {
++    #[cfg(unix)]
++    fs::File::open(
++        path.parent()
++            .filter(|p| !p.as_os_str().is_empty())
++            .unwrap_or_else(|| Path::new(".")),
++    )?
++    .sync_all()?;
++    Ok(())
++}
++
++// Metadata alone misses an in-place edit with restored mtime during rename.
++fn verify_bytes(input: &mut fs::File, to: &Path, published: &Identity) -> io::Result<()> {
++    use io::Seek;
++    let mut output = fs::File::open(to)?;
++    if Identity::from_meta(&output.metadata()?)? != *published {
++        return Err(changed());
++    }
++    input.rewind()?;
++    compare_bytes(input, &mut output, published.length)?;
++    if Identity::read(to)? != *published || input.metadata()?.len() != published.length {
++        return Err(changed());
++    }
++    Ok(())
++}
++
++fn compare_bytes(input: &mut fs::File, output: &mut fs::File, mut left: u64) -> io::Result<()> {
++    use io::Read;
++    let (mut a, mut b) = ([0u8; 16384], [0u8; 16384]);
++    while left > 0 {
++        let n = left.min(a.len() as u64) as usize;
++        input.read_exact(&mut a[..n])?;
++        output.read_exact(&mut b[..n])?;
++        if a[..n] != b[..n] {
++            return Err(changed());
++        }
++        left -= n as u64;
++    }
++    Ok(())
++}
++
++fn copy_checked(from: &Path, to: &Path, before: Identity) -> io::Result<Identity> {
++    copy_retaining_source(from, to, before).map_err(|e| {
++        io::Error::new(
++            e.kind(),
++            format!(
++                "Cross-volume transfer incomplete. Inspect {} and {} before retrying. {e}",
++                from.display(),
++                to.display()
++            ),
++        )
++    })
++}
++
++fn rollback_source(retained: &Path, from: &Path, retired: &fs::Metadata) -> String {
++    let same_object = |path: &Path| {
++        #[cfg(unix)]
++        {
++            use std::os::unix::fs::MetadataExt;
++            fs::symlink_metadata(path).is_ok_and(|m| {
++                (m.dev(), m.ino()) == (retired.dev(), retired.ino())
++            })
++        }
++        #[cfg(not(unix))]
++        { false }
++    };
++    if !same_object(retained) {
++        return format!("Rollback refused. Retained object changed or missing at {}. Locate the original manually.", retained.display());
++    }
++    if let Err(e) = rename_noreplace(retained, from) {
++        return format!("Rollback failed. Inspect {}. {e}", retained.display());
++    }
++    let sync = sync_parent(from);
++    if !same_object(from) {
++        return format!("Rollback identity uncertain. Check {} and {}. Directory sync: {sync:?}", from.display(), retained.display());
++    }
++    match sync {
++        Ok(()) => "Source name restored.".to_owned(),
++        Err(e) => format!("Source renamed back, sync uncertain. {e}"),
++    }
++}
++
++fn copy_retaining_source(from: &Path, to: &Path, before: Identity) -> io::Result<Identity> {
++    let mut input = fs::File::open(from)?;
++    if Identity::from_meta(&input.metadata()?)? != before {
++        return Err(changed());
++    }
++    let published = publish_checked(to, |out| {
++        if io::copy(&mut input, out)? != before.length || Identity::read(from)? != before {
++            return Err(changed());
++        }
++        out.set_permissions(input.metadata()?.permissions())?;
++        Ok(())
++    })?;
++    if Identity::read(from)? != before {
++        return Err(changed());
++    }
++    // Recheck the exact version verified at publication, including ctime.
++    if published.length != before.length
++        || Identity::read(to)? != published
++        || Identity::read(from)? != before
++    {
++        return Err(changed());
++    }
++    // A path check cannot authorize an unlink across volumes. Keep the
++    // source inode, including any late descriptor writes, on its own volume.
++    verify_bytes(&mut input, to, &published)?;
++    let label: String = from
++        .file_name()
++        .ok_or_else(changed)?
++        .to_string_lossy()
++        .chars()
++        .take(36)
++        .collect();
++    let retained = from.with_file_name(format!("SlowOS-recovery-{}-{label}", unique()));
++    rename_noreplace(from, &retained).map_err(|e| {
++        io::Error::other(format!(
++            "Copy published. Source retirement failed. Check both {} and {}. {e}",
++            from.display(),
++            to.display()
++        ))
++    })?;
++    // Capture the object actually retired. It may itself be a late
++    // replacement that should be returned to its own vacant name.
++    let retired_object = fs::symlink_metadata(&retained).map_err(|e| {
++        io::Error::other(format!("Cannot identify retired source. Inspect {}. {e}", retained.display()))
++    })?;
++    let mut finish = || -> io::Result<()> {
++        before.verify_move(&retained)?;
++        sync_parent(&retained)?;
++        verify_bytes(&mut input, to, &published)?;
++        before.verify_move(&retained)?;
++        if !matches!(fs::symlink_metadata(from), Err(e) if e.kind()==ErrorKind::NotFound) {
++            return Err(changed());
++        }
++        Ok(())
++    };
++    if let Err(err) = finish() {
++        let rollback = rollback_source(&retained, from, &retired_object);
++        return Err(io::Error::other(format!(
++            "Transfer uncertain. {rollback} Check both {} and {}. {err}",
++            from.display(),
++            to.display()
++        )));
++    }
++    Ok(published)
++}
++#[cfg(test)]
+ fn transfer(from: &Path, to: &Path) -> io::Result<()> {
++    transfer_checked(from, to, &Identity::read(from)?).map(drop)
++}
++fn transfer_checked(from: &Path, to: &Path, expected: &Identity) -> io::Result<Identity> {
++    if &Identity::read(from)? != expected {
++        return Err(changed());
++    }
+     match rename_noreplace(from, to) {
+-        Err(err)
+-            if err.kind() == ErrorKind::CrossesDevices && fs::symlink_metadata(from)?.is_file() =>
++        Err(e)
++            if e.kind() == ErrorKind::CrossesDevices && fs::symlink_metadata(from)?.is_file() =>
+         {
+-            let mut input = fs::File::open(from)?;
+-            let mut output = fs::File::create_new(to)?;
+-            if let Err(e) = io::copy(&mut input, &mut output)
+-                .and_then(|_| output.set_permissions(input.metadata()?.permissions()))
+-                .and_then(|_| output.sync_all())
+-            {
+-                let _ = fs::remove_file(to);
+-                return Err(e);
+-            }
+-            fs::remove_file(from)
+-        }
+-        result => result,
+-    }
+-}
+-
++            copy_checked(from, to, expected.clone())
++        }
++        Ok(()) => {
++            #[cfg(unix)]
++            for path in [to, from] {
++                if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
++                    fs::File::open(dir)
++                        .and_then(|f| f.sync_all())
++                        .map_err(|e| {
++                            io::Error::other(format!(
++                                "Moved to {}, directory sync uncertain. Check both locations. {e}",
++                                to.display()
++                            ))
++                        })?;
++                }
++            }
++            let moved = Identity::read(to)?;
++            expected.verify_move(to).map_err(|e| {
++                io::Error::other(format!("Moved item changed. Inspect {}. {e}", to.display()))
++            })?;
++            Ok(moved)
++        }
++        Err(e) => Err(e),
++    }
++}
++
++#[cfg(test)]
+ fn insert(
+     dir: &Path,
+     original: &Path,
+     size: u64,
+     put: impl FnOnce(&Path) -> io::Result<()>,
+-) -> io::Result<()> {
++) -> io::Result<Receipt> {
++    insert_checked(dir, original, size, |dest| {
++        put(dest)?;
++        Identity::read(dest)
++    })
++}
++fn insert_checked(
++    dir: &Path,
++    original: &Path,
++    size: u64,
++    put: impl FnOnce(&Path) -> io::Result<Identity>,
++) -> io::Result<Receipt> {
+     let _guard = lock(dir)?;
+     let mut manifest = TrashManifest::load(dir)?;
+     let name = original
+@@ -152,7 +776,13 @@
+         dest = dir.join(format!("{stem} ({counter}){ext}"));
+         counter += 1;
+     }
++    let generation = unique();
+     manifest.entries.push(TrashEntry {
++        generation: generation.clone(),
++        seal: None,
++        parent: original.parent().map(Parent::capture).transpose()?,
++        observed: None,
++        incomplete: false,
+         original_name: name.into_owned(),
+         original_path: original.to_path_buf(),
+         trash_path: dest.clone(),
+@@ -161,43 +791,145 @@
+     });
+     // Persist recovery metadata before removing the only copy of a file.
+     manifest.save(dir)?;
+-    if let Err(e) = put(&dest) {
+-        manifest.entries.pop();
+-        manifest.save(dir)?;
+-        return Err(e);
+-    }
+-    Ok(())
+-}
+-
++    let observed = match put(&dest) {
++        Ok(id) => id,
++        Err(e) => {
++            // A completed copy can survive a failure to remove the source.
++            if e.kind() == ErrorKind::AlreadyExists
++                || matches!(fs::symlink_metadata(&dest),Err(ref err) if err.kind()==ErrorKind::NotFound)
++            {
++                manifest.entries.pop();
++                if let Err(cleanup) = manifest.save(dir) {
++                    return Err(io::Error::other(format!("{e} Trash index cleanup failed. {cleanup}")));
++                }
++            }
++            return Err(e);
++        }
++    };
++    if Identity::read(&dest)? != observed {
++        return Err(changed());
++    }
++    manifest.entries.last_mut().unwrap().seal = Some(observed.clone());
++    manifest.save(dir).map_err(|e| {
++        io::Error::other(format!(
++            "Item published at {}. Index durability uncertain. Inspect Trash. {e}",
++            dest.display()
++        ))
++    })?;
++    Ok(Receipt {
++        generation,
++        original: original.to_owned(),
++        observed,
++    })
++}
++
++#[derive(Clone, Debug)]
++pub struct Receipt {
++    generation: String,
++    pub original: PathBuf,
++    observed: Identity,
++}
++impl Receipt {
++    pub fn retired(&self) -> io::Result<bool> {
++        let dir = trash_dir();
++        let _guard = lock(&dir)?;
++        Ok(!TrashManifest::load(&dir)?.entries.iter().any(|e| {
++            e.generation == self.generation
++                && e.original_path == self.original
++                && e.observed.as_ref() == Some(&self.observed)
++        }))
++    }
++    pub fn restore(&self) -> io::Result<()> {
++        let dir = trash_dir();
++        let _guard = lock(&dir)?;
++        let mut m = TrashManifest::load(&dir)?;
++        let i = m
++            .entries
++            .iter()
++            .position(|e| {
++                e.generation == self.generation
++                    && e.original_path == self.original
++                    && e.observed.as_ref() == Some(&self.observed)
++            })
++            .ok_or_else(changed)?;
++        m.restore(&dir, i)
++    }
++}
++#[derive(Clone, Debug)]
++pub struct Candidate {
++    path: PathBuf,
++    observed: Identity,
++}
++impl Candidate {
++    // A file browser can list large folders without walking every subtree.
++    pub fn from_listing(path: &Path, metadata: &fs::Metadata) -> io::Result<Self> {
++        Ok(Self {
++            path: path.to_owned(),
++            observed: Identity::from_meta(metadata)?,
++        })
++    }
++    pub fn prepare(&self) -> io::Result<Self> {
++        if Identity::from_meta(&fs::symlink_metadata(&self.path)?)? != self.observed {
++            return Err(changed());
++        }
++        let item = Self::capture(&self.path)?;
++        if Identity::from_meta(&fs::symlink_metadata(&self.path)?)? != self.observed {
++            return Err(changed());
++        }
++        Ok(item)
++    }
++    pub fn capture(path: &Path) -> io::Result<Self> {
++        Ok(Self {
++            path: path.to_owned(),
++            observed: Identity::read(path)?,
++        })
++    }
++    pub fn path(&self) -> &Path {
++        &self.path
++    }
++    pub fn commit(&self) -> io::Result<Receipt> {
++        let source = &self.path;
++        let dir = trash_dir();
++        fs::create_dir_all(&dir)?;
++        let root = dir.canonicalize()?;
++        let parent = source.parent().ok_or_else(changed)?;
++        let actual = if parent.as_os_str().is_empty() {
++            std::env::current_dir()?
++        } else {
++            parent.canonicalize()?
++        }
++        .join(source.file_name().ok_or_else(changed)?);
++        if slowcore::safety::is_system_path(source)
++            || actual.starts_with(&root)
++            || root.starts_with(&actual)
++            || (source.is_dir() && !source.is_symlink() && root.starts_with(source.canonicalize()?))
++        {
++            return Err(io::Error::new(
++                ErrorKind::PermissionDenied,
++                "cannot trash system folder or trash contents",
++            ));
++        }
++        // Reject unrepresentable timestamps anywhere in the tree before moving it.
++        serde_json::to_writer(io::sink(), &self.observed).map_err(|e| {
++            io::Error::other(format!(
++                "Cannot record this item in Trash. Source untouched. {e}"
++            ))
++        })?;
++        insert_checked(&dir, source, self.observed.length, |dest| {
++            transfer_checked(source, dest, &self.observed)
++        })
++    }
++}
+ pub fn move_to_trash(source: &Path) -> io::Result<()> {
+-    let dir = trash_dir();
+-    if slowcore::safety::is_system_path(source)
+-        || source.starts_with(&dir)
+-        || dir.starts_with(source)
+-    {
+-        return Err(io::Error::new(
+-            ErrorKind::PermissionDenied,
+-            "cannot trash system folder or trash contents",
+-        ));
+-    }
+-    insert(&dir, source, fs::symlink_metadata(source)?.len(), |dest| {
+-        transfer(source, dest)
+-    })
++    Candidate::capture(source)?.commit().map(|_| ())
+ }
+ 
+ pub fn trash_text(original: &Path, content: &str) -> io::Result<()> {
+     use std::io::Write;
+-    insert(&trash_dir(), original, content.len() as u64, |dest| {
+-        let mut file = fs::File::create_new(dest)?;
+-        if let Err(e) = file
+-            .write_all(content.as_bytes())
+-            .and_then(|_| file.sync_all())
+-        {
+-            let _ = fs::remove_file(dest);
+-            return Err(e);
+-        }
+-        Ok(())
++    insert_checked(&trash_dir(), original, content.len() as u64, |dest| {
++        publish_checked(dest, |f| f.write_all(content.as_bytes()))
+     })
++    .map(|_| ())
+ }
+ 
+ pub fn restore_from_trash(original: &Path) -> io::Result<()> {
+@@ -254,3 +986,65 @@
+         fs::remove_dir_all(dir)
+     }
+ }
++
++#[cfg(test)]
++mod preservation {
++    use super::*;
++    use std::io::Write;
++
++    #[test]
++    fn interrupted_copies_are_not_restore_candidates() -> io::Result<()> {
++        let root = std::env::temp_dir().join(unique());
++        fs::create_dir(&root)?;
++        let dir = root.join("trash");
++        let file = root.join("note.txt");
++        let failure = insert(&dir, &file, 8, |dest| {
++            publish(dest, |out| {
++                out.write_all(b"half")?;
++                assert!(!dest.exists());
++                Err(io::Error::other("injected write failure"))
++            })
++        });
++        assert!(failure.is_err());
++        assert!(TrashManifest::load(&dir)?.entries.is_empty());
++        insert(&dir, &file, 8, |dest| fs::write(dest, b"complete"))?;
++        fs::write(dir.join("note.txt"), b"half")?;
++        let mut m = TrashManifest::load(&dir)?;
++        assert!(m.entries[0].incomplete);
++        assert!(m.restore(&dir, 0).is_err() && m.delete(0).is_err());
++        assert!(!file.exists());
++        let old = root.join("old");
++        fs::write(&old, b"data")?;
++        fs::write(&file, b"keep")?;
++        assert!(copy_across(&old, &file).is_err());
++        assert_eq!(fs::read(&file)?, b"keep");
++        assert_eq!(fs::read(&old)?, b"data");
++        fs::remove_file(&file)?;
++        copy_across(&old, &file)?;
++        assert!(!old.exists());
++        assert_eq!(fs::read(&file)?, b"data");
++        fs::remove_dir_all(root)
++    }
++
++    #[test]
++    fn legacy_txt_restores_to_recorded_folder() -> io::Result<()> {
++        let root = std::env::temp_dir().join(unique());
++        let dir = root.join("trash");
++        let to = root.join("slownote/example_42.txt");
++        let from = dir.join("example_42.txt");
++        fs::create_dir_all(&dir)?;
++        let text = "title: example\ncreated: then\nmodified: later\n\n日本語";
++        fs::write(&from, text)?;
++        fs::write(
++            dir.join("manifest.json"),
++            serde_json::to_vec(&serde_json::json!({"entries":[{
++                "original_name":"example_42.txt","original_path":to,"trash_path":from,
++                "trashed_at":"2024-01-01 12:00","size":text.len()
++            }]}))?,
++        )?;
++        TrashManifest::load(&dir)?.restore(&dir, 0)?;
++        assert_eq!(fs::read_to_string(&to)?, text);
++        assert!(!to.with_file_name("notes.json").exists());
++        fs::remove_dir_all(root)
++    }
++}

@@ -1,0 +1,3016 @@
+--- a/slowcore/src/lib.rs
++++ b/slowcore/src/lib.rs
+@@ -38,3 +38,8 @@
+ 
+ #[cfg(target_os="macos")]
+ pub mod mac_quit;
++
++#[cfg(any(target_os = "macos", target_os = "linux"))]
++pub mod write_storage;
++#[cfg(any(target_os = "macos", target_os = "linux"))]
++pub mod write_shutdown;
+--- /dev/null
++++ b/slowcore/src/write_shutdown.rs
+@@ -0,0 +1,169 @@
++//! Shared window leases also cover editors opened by Files or the command line.
++//! A desktop request is advisory. Only an exclusive lease permits shutdown.
++use crate::write_storage::{private_dir, state_dir};
++use std::{
++    fs::{File, OpenOptions},
++    io::{self, Write},
++    os::unix::fs::OpenOptionsExt,
++    path::{Path, PathBuf},
++};
++
++fn open(dir: &Path) -> io::Result<File> {
++    private_dir(dir)?;
++    OpenOptions::new()
++        .read(true)
++        .write(true)
++        .create(true)
++        .truncate(false)
++        .mode(0o600)
++        .custom_flags(libc::O_NOFOLLOW)
++        .open(dir.join("windows.lock"))
++}
++
++// Keep a second lease on the directory itself. Removing or recreating
++// windows.lock must not make an active window invisible to the desktop.
++// Hold the stable parent as well. Recreating the entire sessions directory
++// must not split the shared and exclusive locks into independent groups.
++fn anchor(dir: &Path) -> io::Result<File> {
++    let parent = dir
++        .parent()
++        .ok_or_else(|| io::Error::other("Missing session parent"))?;
++    File::options()
++        .read(true)
++        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
++        .open(parent)
++}
++
++pub struct Clearance {
++    _anchor: File,
++    _directory: File,
++    _gate: File,
++}
++
++pub struct Window {
++    _anchor: File,
++    _directory: File,
++    _lease: File,
++    request: PathBuf,
++    seen: Vec<u8>,
++}
++impl Window {
++    pub fn register() -> io::Result<Self> {
++        Self::in_dir(&state_dir()?.join("sessions"))
++    }
++    fn in_dir(dir: &Path) -> io::Result<Self> {
++        let request = dir.join("request");
++        let seen = std::fs::read(&request).unwrap_or_default();
++        let lease = open(dir)?;
++        let directory = File::open(dir)?;
++        let parent = anchor(dir)?;
++        parent.try_lock_shared().map_err(io::Error::from)?;
++        directory.try_lock_shared().map_err(io::Error::from)?;
++        lease.try_lock_shared().map_err(io::Error::from)?;
++        Ok(Self {
++            _anchor: parent,
++            _directory: directory,
++            _lease: lease,
++            request,
++            seen,
++        })
++    }
++    pub fn requested(&mut self) -> bool {
++        let Ok(token) = std::fs::read(&self.request) else {
++            return false;
++        };
++        if token.is_empty() || token == self.seen {
++            return false;
++        }
++        self.seen = token;
++        true
++    }
++}
++
++pub fn request_or_lock() -> io::Result<Option<Clearance>> {
++    request_in(&state_dir()?.join("sessions"))
++}
++
++fn request_in(dir: &Path) -> io::Result<Option<Clearance>> {
++    use std::fs::TryLockError;
++    use std::time::{SystemTime, UNIX_EPOCH};
++    let gate = open(dir)?;
++    let directory = File::open(dir)?;
++    let parent = anchor(dir)?;
++    match parent
++        .try_lock()
++        .and_then(|()| directory.try_lock())
++        .and_then(|()| gate.try_lock())
++    {
++        Ok(()) => Ok(Some(Clearance {
++            _anchor: parent,
++            _directory: directory,
++            _gate: gate,
++        })),
++        Err(TryLockError::Error(e)) => Err(e),
++        Err(TryLockError::WouldBlock) => {
++            let token = SystemTime::now()
++                .duration_since(UNIX_EPOCH)
++                .unwrap_or_default()
++                .as_nanos();
++            let mut request = OpenOptions::new()
++                .write(true)
++                .create(true)
++                .truncate(true)
++                .mode(0o600)
++                .custom_flags(libc::O_NOFOLLOW)
++                .open(dir.join("request"))?;
++            write!(request, "{}-{token}", std::process::id())?;
++            Ok(None)
++        }
++    }
++}
++
++#[test]
++fn shutdown_waits_for_every_window_and_requires_retry() {
++    let dir = std::env::temp_dir()
++        .join(format!("gate-{}", std::process::id()))
++        .join("sessions");
++    let mut a = Window::in_dir(&dir).unwrap();
++    let mut b = Window::in_dir(&dir).unwrap();
++    assert!(request_in(&dir).unwrap().is_none());
++    assert!(a.requested() && b.requested() && !a.requested());
++    drop(a);
++    assert!(request_in(&dir).unwrap().is_none());
++    drop(b);
++    let gate = request_in(&dir).unwrap().unwrap();
++    assert!(Window::in_dir(&dir).is_err());
++    drop(gate);
++    assert!(!Window::in_dir(&dir).unwrap().requested());
++}
++
++#[test]
++fn removing_lock_name_does_not_grant_shutdown() {
++    let dir = std::env::temp_dir()
++        .join(format!("gate-replaced-{}", std::process::id()))
++        .join("sessions");
++    let mut window = Window::in_dir(&dir).unwrap();
++    assert!(request_in(&dir).unwrap().is_none());
++    std::fs::remove_file(dir.join("windows.lock")).unwrap();
++    assert!(request_in(&dir).unwrap().is_none());
++    assert!(window.requested());
++    drop(window);
++    assert!(request_in(&dir).unwrap().is_some());
++    std::fs::remove_dir_all(dir).unwrap();
++}
++
++#[test]
++fn replacing_sessions_cannot_bypass_a_window_or_clearance() {
++    let root = std::env::temp_dir().join(format!("gate-parent-{}", std::process::id()));
++    let dir = root.join("sessions");
++    let mut live = Window::in_dir(&dir).unwrap();
++    std::fs::rename(&dir, root.join("previous")).unwrap();
++    assert!(request_in(&dir).unwrap().is_none());
++    assert!(live.requested());
++    drop(live);
++    let guard = request_in(&dir).unwrap().unwrap();
++    std::fs::rename(&dir, root.join("again")).unwrap();
++    assert!(Window::in_dir(&dir).is_err());
++    drop(guard);
++    std::fs::remove_dir_all(root).unwrap();
++}
+--- /dev/null
++++ b/slowcore/src/write_storage.rs
+@@ -0,0 +1,642 @@
++//! slowWrite publication only. Other apps keep their existing storage policy.
++use crate::storage::rename_noreplace;
++use std::{
++    ffi::CString,
++    fs::{self, File, OpenOptions},
++    io::{self, Read, Write},
++    os::unix::{
++        ffi::OsStrExt,
++        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
++    },
++    path::Path,
++    sync::atomic::{AtomicU64, Ordering},
++};
++
++pub fn sync_parent(path: &Path) -> io::Result<()> {
++    let dir = path
++        .parent()
++        .filter(|p| !p.as_os_str().is_empty())
++        .unwrap_or(Path::new("."));
++    File::open(dir)?.sync_all()
++}
++
++fn conflict() -> io::Error {
++    io::Error::other("Destination changed or is in use. Your edits are still open. Use Save As with another name.")
++}
++
++fn regular(path: &Path, write: bool) -> io::Result<File> {
++    let meta = fs::symlink_metadata(path)?;
++    if !meta.is_file()
++        || (write
++            && (meta.permissions().readonly()
++                || meta.nlink() != 1
++                || meta.uid() != unsafe { libc::geteuid() }
++                || meta.mode() & 0o7000 != 0))
++    {
++        return Err(io::Error::new(
++            io::ErrorKind::PermissionDenied,
++            "Choose a writable regular file you own with Save As",
++        ));
++    }
++    let file = OpenOptions::new()
++        .read(true)
++        .write(write)
++        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
++        .open(path)?;
++    let now = file.metadata()?;
++    if (now.dev(), now.ino()) != (meta.dev(), meta.ino()) || !now.is_file() {
++        return Err(conflict());
++    }
++    Ok(file)
++}
++
++pub fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
++    let mut data = Vec::new();
++    regular(path, false)?.read_to_end(&mut data)?;
++    Ok(data)
++}
++
++pub enum Publish<'a> {
++    Draft,
++    New,
++    Replace(&'a [u8]),
++}
++
++// Atomic exchange keeps the displaced inode accessible even if a non-cooperating
++// writer renames over the checked destination between comparison and publication.
++fn exchange(a: &Path, b: &Path) -> io::Result<()> {
++    let a = CString::new(a.as_os_str().as_bytes())?;
++    let b = CString::new(b.as_os_str().as_bytes())?;
++    // SAFETY: both paths are NUL-terminated and remain live through the call.
++    #[cfg(target_os = "macos")]
++    let rc = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) };
++    #[cfg(target_os = "linux")]
++    let rc = unsafe {
++        libc::syscall(
++            libc::SYS_renameat2,
++            libc::AT_FDCWD,
++            a.as_ptr(),
++            libc::AT_FDCWD,
++            b.as_ptr(),
++            libc::RENAME_EXCHANGE,
++        )
++    };
++    if rc == 0 {
++        Ok(())
++    } else {
++        Err(io::Error::last_os_error())
++    }
++}
++
++pub fn publish(path: &Path, bytes: &[u8], policy: Publish<'_>) -> io::Result<()> {
++    publish_inner(path, bytes, policy, || Ok(()))
++}
++
++fn publish_inner(
++    path: &Path,
++    bytes: &[u8],
++    policy: Publish<'_>,
++    before_publish: impl FnOnce() -> io::Result<()>,
++) -> io::Result<()> {
++    publish_file(path, bytes, policy, |_| before_publish()).map(drop)
++}
++
++// The secondary lock travels with the JSON inode. A scan cannot claim a
++// live snapshot during a gap in the separate lock name.
++pub fn publish_checkpoint(
++    path: &Path,
++    bytes: &[u8],
++    replacing: bool,
++    verify: impl FnOnce() -> io::Result<()>,
++) -> io::Result<File> {
++    let policy = if replacing {
++        Publish::Draft
++    } else {
++        Publish::New
++    };
++    publish_file(path, bytes, policy, |file| {
++        file.try_lock()?;
++        verify()
++    })
++}
++
++pub fn lock_checkpoint(path: &Path) -> io::Result<File> {
++    let file = regular(path, false)?;
++    file.try_lock().map_err(io::Error::from)?;
++    Ok(file)
++}
++
++// The descriptor, name and intended contents must all agree. In particular,
++// a writer can replace a staged name without changing the open descriptor.
++fn check_stage(path: &Path, file: &File, bytes: &[u8], mode: u32) -> io::Result<()> {
++    let held = file.metadata()?;
++    let named = fs::symlink_metadata(path)?;
++    if !named.is_file()
++        || named.nlink() != 1
++        || (named.dev(), named.ino()) != (held.dev(), held.ino())
++        || named.uid() != unsafe { libc::geteuid() }
++        || named.mode() & 0o7777 != mode
++        || read_regular(path)? != bytes
++    {
++        return Err(conflict());
++    }
++    Ok(())
++}
++
++// Give a displaced draft a discoverable name before verification or
++// retirement. Never overwrite an existing recovery choice.
++pub fn park_checkpoint(path: &Path) -> io::Result<std::path::PathBuf> {
++    static SERIAL: AtomicU64 = AtomicU64::new(0);
++    for _ in 0..128 {
++        let id = SERIAL.fetch_add(1, Ordering::Relaxed);
++        let parked = path.with_file_name(format!("draft-kept-{}-{id}.json", std::process::id()));
++        match rename_noreplace(path, &parked) {
++            Ok(()) => return Ok(parked),
++            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
++            Err(e) => return Err(e),
++        }
++    }
++    Err(conflict())
++}
++
++fn publish_file(
++    path: &Path,
++    bytes: &[u8],
++    policy: Publish<'_>,
++    before_publish: impl FnOnce(&File) -> io::Result<()>,
++) -> io::Result<File> {
++    publish_with_hook(path, bytes, policy, before_publish, || Ok(()))
++}
++
++fn publish_with_hook(
++    path: &Path,
++    bytes: &[u8],
++    policy: Publish<'_>,
++    before_publish: impl FnOnce(&File) -> io::Result<()>,
++    after_exchange: impl FnOnce() -> io::Result<()>,
++) -> io::Result<File> {
++    static NEXT: AtomicU64 = AtomicU64::new(0);
++    let (mut tmp, mut file) = loop {
++        let id = NEXT.fetch_add(1, Ordering::Relaxed);
++        let name = path.with_file_name(format!(".slowwrite-{}-{id}.tmp", std::process::id()));
++        if name == path {
++            continue;
++        }
++        match OpenOptions::new()
++            .create_new(true)
++            .write(true)
++            .mode(0o600)
++            .open(&name)
++        {
++            Ok(f) => break (name, f),
++            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
++            Err(e) => return Err(e),
++        }
++    };
++    let sibling = tmp.clone();
++    let mut published = false;
++    let mut private_stage = None;
++    let mut mode = 0o600;
++    let result = (|| {
++        file.write_all(bytes)?;
++        let mut guards = None;
++        if let Publish::Replace(expected) = policy {
++            let old = regular(path, true)?;
++            old.try_lock().map_err(|_| conflict())?;
++            let meta = old.metadata()?;
++            if read_regular(path)? != expected {
++                return Err(conflict());
++            }
++            // Never widen access by silently changing group on replacement.
++            if file.metadata()?.gid() != meta.gid() {
++                return Err(conflict());
++            }
++            file.try_lock().map_err(|_| conflict())?;
++            mode = meta.mode() & 0o777;
++            if mode != 0o600 {
++                // Prepare shared access inside a private sibling directory.
++                // Never chmod the live destination after exchange.
++                use std::os::unix::fs::DirBuilderExt;
++                let dir = tmp.with_extension("private");
++                fs::DirBuilder::new().mode(0o700).create(&dir)?;
++                let inner = dir.join("document");
++                private_stage = Some(dir);
++                rename_noreplace(&tmp, &inner)?;
++                tmp = inner;
++                check_stage(&tmp, &file, bytes, 0o600)?;
++                file.set_permissions(fs::Permissions::from_mode(mode))?;
++                sync_parent(&tmp)?;
++            }
++            guards = Some((old, meta));
++        }
++        file.sync_all()?;
++        if let Publish::Replace(expected) = policy {
++            if read_regular(path)? != expected {
++                return Err(conflict());
++            }
++        }
++        let previous = if matches!(policy, Publish::Draft) {
++            match regular(path, false) {
++                Ok(old) => Some((old, read_regular(path)?)),
++                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
++                Err(e) => return Err(e),
++            }
++        } else {
++            None
++        };
++        before_publish(&file)?;
++        check_stage(&tmp, &file, bytes, mode)?;
++        match policy {
++            Publish::Draft if previous.is_some() => {
++                let (old, expected) = previous.unwrap();
++                // The new inode is locked by publish_checkpoint. Both names
++                // remain recoverable across a crash or failed comparison.
++                tmp = park_checkpoint(&tmp)?;
++                exchange(&tmp, path)?;
++                published = true;
++                let verify = (|| -> io::Result<()> {
++                    sync_parent(path)?;
++                    check_stage(path, &file, bytes, mode)?;
++                    check_stage(&tmp, &old, &expected, 0o600)?;
++                    fs::remove_file(&tmp)
++                })();
++                if let Err(e) = verify {
++                    return Err(io::Error::other(format!(
++                        "Check both drafts {} and {}. {e}",
++                        path.display(),
++                        tmp.display()
++                    )));
++                }
++            }
++            Publish::Draft | Publish::New => {
++                rename_noreplace(&tmp, path)?;
++                published = true;
++                check_stage(path, &file, bytes, mode)?;
++            }
++            Publish::Replace(expected) => {
++                // Reject a restriction observed before publication. After
++                // exchange verify both inodes and leave newer permissions alone.
++                let (old_file, initial) = guards.as_ref().unwrap();
++                let unchanged = |m: &fs::Metadata| {
++                    (m.dev(), m.ino(), m.uid(), m.gid(), m.mode(), m.nlink())
++                        == (
++                            initial.dev(),
++                            initial.ino(),
++                            initial.uid(),
++                            initial.gid(),
++                            initial.mode(),
++                            1,
++                        )
++                };
++                if file.metadata()?.gid() != initial.gid()
++                    || !unchanged(&fs::symlink_metadata(path)?)
++                {
++                    return Err(conflict());
++                }
++                exchange(&tmp, path)?;
++                published = true;
++
++                // Never run generic temp cleanup after exchange. The temp name
++                // now belongs to the displaced document.
++                let verified = (|| -> io::Result<()> {
++                    after_exchange()?;
++                    // A restriction on the old inode can land between stat
++                    // and exchange. Revoke access on the new inode on that
++                    // conflict. Never add a permission after publication.
++                    let moved = old_file.metadata()?;
++                    if moved.mode() & initial.mode() & 0o777 != initial.mode() & 0o777
++                        || moved.uid() != initial.uid()
++                        || moved.gid() != initial.gid()
++                    {
++                        file.set_permissions(fs::Permissions::from_mode(0))?;
++                        return Err(conflict());
++                    }
++                    sync_parent(path)?;
++                    if private_stage.is_some() {
++                        sync_parent(&tmp)?;
++                    }
++                    check_stage(path, &file, bytes, mode)?;
++                    if !unchanged(&fs::symlink_metadata(&tmp)?)
++                        || read_regular(&tmp)? != expected
++                        || file.metadata()?.gid() != initial.gid()
++                    {
++                        return Err(conflict());
++                    }
++                    if !unchanged(&old_file.metadata()?) {
++                        return Err(conflict());
++                    }
++                    fs::remove_file(&tmp)
++                })();
++                if let Err(e) = verified {
++                    // Keep the original as a sibling at the reported path,
++                    // even when staging used a private directory. Never move
++                    // a substituted name or overwrite a new occupant.
++                    if private_stage.is_some() && fs::symlink_metadata(&tmp).is_ok_and(|m|
++                        (m.dev(), m.ino()) == (initial.dev(), initial.ino()))
++                        && rename_noreplace(&tmp, &sibling).is_ok()
++                    {
++                        tmp = sibling;
++                        let _ = sync_parent(path);
++                    }
++                    return Err(io::Error::other(format!(
++                        "Save needs review. Keep both {} and {}. {e}",
++                        path.display(),
++                        tmp.display()
++                    )));
++                }
++            }
++        }
++        sync_parent(path)?;
++        check_stage(path, &file, bytes, mode)
++    })();
++    if !published {
++        if check_stage(&tmp, &file, bytes, mode).is_err() {
++            return Err(io::Error::other(format!(
++                "Staged data changed. Check {} before retrying.",
++                tmp.display()
++            )));
++        }
++        let _ = fs::remove_file(&tmp);
++    }
++    if let Some(dir) = private_stage {
++        // Only remove empty directories. Conflicts retain the displaced file.
++        let _ = fs::remove_dir(dir);
++    }
++    result.map(|()| file)
++}
++
++// Pi runs as root with /root/.config on the USB-exported volume. Never fall
++// back to that volume or the working directory if private storage fails.
++pub fn state_dir() -> io::Result<std::path::PathBuf> {
++    let home = crate::storage::home_dir()
++        .filter(|p| p.is_absolute())
++        .ok_or_else(|| io::Error::other("Private home directory unavailable"))?;
++    #[cfg(target_os = "linux")]
++    let path = home.join(".local/state/slowwrite");
++    #[cfg(target_os = "macos")]
++    let path = home.join("Library/Application Support/co.slowcomputer.slowwrite");
++    Ok(path)
++}
++
++// Validate ancestors from HOME downwards before reading or creating a child.
++// A shared search path is acceptable only when no other user can write to it.
++// The leaf itself must be private. Never chmod or follow an existing link.
++fn validate_component(path: &Path, leaf: bool) -> io::Result<()> {
++    let m = fs::symlink_metadata(path)?;
++    let forbidden = if leaf { 0o077 } else { 0o022 };
++    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & forbidden != 0 {
++        return Err(io::Error::new(
++            io::ErrorKind::PermissionDenied,
++            format!("Unsafe private storage path {}", path.display()),
++        ));
++    }
++    Ok(())
++}
++
++#[cfg(any(target_os = "linux", test))]
++fn linux_volume_allowed(path: &Path, kind: u64, device: u64, root_device: u64) -> bool {
++    if matches!(kind, 0x4d44 | 0x2011bab0 | 0x01021994 | 0x858458f6) {
++        return false;
++    }
++    !path.starts_with("/root") || (kind == 0xef53 && device == root_device)
++}
++
++fn check_volume(path: &Path) -> io::Result<()> {
++    #[cfg(target_os = "linux")]
++    {
++        let c = CString::new(path.as_os_str().as_bytes())?;
++        let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
++        // SAFETY: the C path is live and the kernel initializes info on success.
++        if unsafe { libc::statfs(c.as_ptr(), info.as_mut_ptr()) } != 0 {
++            return Err(io::Error::last_os_error());
++        }
++        let kind = unsafe { info.assume_init() }.f_type as u64;
++        if !linux_volume_allowed(
++            path,
++            kind,
++            fs::metadata(path)?.dev(),
++            fs::metadata("/")?.dev(),
++        ) {
++            return Err(io::Error::other(
++                "Recovery needs private persistent storage on the root filesystem",
++            ));
++        }
++    }
++    #[cfg(not(target_os = "linux"))]
++    let _ = path;
++    Ok(())
++}
++
++pub fn check_private_dir(dir: &Path) -> io::Result<bool> {
++    if !dir.is_absolute()
++        || dir
++            .components()
++            .any(|c| c == std::path::Component::ParentDir)
++    {
++        return Err(io::Error::other("Private directory unavailable"));
++    }
++    let home = crate::storage::home_dir().filter(|h| h.is_absolute() && dir.starts_with(h));
++    if let Some(home) = home {
++        let mut path = home.clone();
++        validate_component(&path, false)?;
++        for part in dir.strip_prefix(&home).unwrap().components() {
++            path.push(part);
++            match validate_component(&path, path == dir) {
++                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
++                result => result?,
++            }
++        }
++    }
++    match validate_component(dir, true) {
++        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
++        result => result?,
++    }
++    check_volume(dir)?;
++    Ok(true)
++}
++
++pub fn private_dir(dir: &Path) -> io::Result<()> {
++    use std::os::unix::fs::DirBuilderExt;
++    if check_private_dir(dir)? {
++        return Ok(());
++    }
++    let mut missing = Vec::new();
++    for p in dir.ancestors() {
++        if p.try_exists()? {
++            check_volume(p)?;
++            break;
++        }
++        missing.push(p);
++    }
++    for p in missing.into_iter().rev() {
++        match fs::DirBuilder::new().mode(0o700).create(p) {
++            Ok(()) => sync_parent(p)?,
++            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
++            Err(e) => return Err(e),
++        }
++        validate_component(p, true)?;
++        check_volume(p)?;
++    }
++    if !check_private_dir(dir)? {
++        return Err(io::Error::other("Private directory disappeared"));
++    }
++    Ok(())
++}
++
++pub fn open_draft_lock(path: &Path) -> io::Result<File> {
++    OpenOptions::new()
++        .read(true)
++        .write(true)
++        .create(true)
++        .truncate(false)
++        .mode(0o600)
++        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
++        .open(path)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::{Arc, Barrier};
++    #[test]
++    fn pi_volume_policy_with_simulated_filesystem_ids() {
++        let p = Path::new("/root/.local/state/slowwrite/recovery");
++        assert!(linux_volume_allowed(p, 0xef53, 2, 2));
++        assert!(!linux_volume_allowed(p, 0xef53, 3, 2));
++        for kind in [0x4d44, 0x2011bab0, 0x01021994, 0x858458f6, 0x794c7630] {
++            assert!(!linux_volume_allowed(p, kind, 2, 2));
++        }
++    }
++
++    fn fixture(name: &str) -> std::path::PathBuf {
++        let dir = std::env::temp_dir().join(format!("write-storage-{}-{name}", std::process::id()));
++        private_dir(&dir).unwrap();
++        dir.join("saved.txt")
++    }
++    #[test]
++    fn two_real_concurrent_publications_have_one_winner() {
++        let p = fixture("race");
++        publish(&p, b"base", Publish::New).unwrap();
++        let barrier = Arc::new(Barrier::new(2));
++        let writers = [b"aaaa", b"bbbb"].map(|data| {
++            let path = p.clone();
++            let barrier = barrier.clone();
++            std::thread::spawn(move || {
++                barrier.wait();
++                publish(&path, data, Publish::Replace(b"base"))
++            })
++        });
++        let results = writers.map(|w| w.join().unwrap());
++        assert_eq!(
++            results.iter().filter(|r| r.is_ok()).count(),
++            1,
++            "{results:?}"
++        );
++        assert_eq!(
++            fs::read(p).unwrap(),
++            if results[0].is_ok() { b"aaaa" } else { b"bbbb" }
++        );
++    }
++    #[test]
++    fn fail_before_rename_keeps_old_and_cleans_temp() {
++        let p = fixture("io");
++        publish(&p, b"before", Publish::Draft).unwrap();
++        let failure = publish_inner(&p, b"after", Publish::Draft, || {
++            Err(io::Error::other("injected failure"))
++        });
++        assert!(failure.is_err());
++        assert_eq!(fs::read(&p).unwrap(), b"before");
++        assert_eq!(fs::read_dir(p.parent().unwrap()).unwrap().count(), 1);
++    }
++    #[test]
++    fn late_permission_restriction_stays_in_force() {
++        let p = fixture("late-mode");
++        fs::write(&p, b"base").unwrap();
++        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
++        let result = publish_inner(&p, b"ours", Publish::Replace(b"base"), || {
++            fs::set_permissions(&p, fs::Permissions::from_mode(0o600))
++        });
++        assert!(result.is_err());
++        assert_eq!(fs::read(&p).unwrap(), b"base");
++        assert_eq!(p.metadata().unwrap().mode() & 0o777, 0o600);
++    }
++    #[test]
++    fn external_edit_during_save_is_retained() {
++        let p = fixture("external");
++        fs::write(&p, b"base").unwrap();
++        let result = publish_inner(&p, b"ours", Publish::Replace(b"base"), || {
++            fs::write(&p, b"late")
++        });
++        assert!(result.is_err());
++        // The edit was injected after the final preflight comparison. The
++        // displaced file must survive and its location must be reported.
++        let error = result.unwrap_err().to_string();
++        let dir = p.parent().unwrap();
++        let other = fs::read_dir(dir)
++            .unwrap()
++            .map(|e| e.unwrap().path())
++            .find(|name| *name != p)
++            .unwrap();
++        assert_eq!(fs::read(&other).unwrap(), b"late");
++        assert!(error.contains(other.to_str().unwrap()));
++        assert_eq!(fs::read(&p).unwrap(), b"ours");
++    }
++    #[test]
++    fn stale_revision_never_replaces_a_newer_file() {
++        let p = fixture("stale");
++        fs::write(&p, b"late").unwrap();
++        assert!(publish(&p, b"ours", Publish::Replace(b"base")).is_err());
++        assert_eq!(fs::read(&p).unwrap(), b"late");
++        assert_eq!(fs::read_dir(p.parent().unwrap()).unwrap().count(), 1);
++    }
++    #[test]
++    fn symlink_and_hardlink_never_replace_the_target() {
++        let p = fixture("links");
++        fs::write(&p, b"base").unwrap();
++        let link = p.with_extension("alias");
++        std::os::unix::fs::symlink(&p, &link).unwrap();
++        assert!(publish(&link, b"ours", Publish::Replace(b"base")).is_err());
++        let hard = p.with_extension("hard");
++        fs::hard_link(&p, &hard).unwrap();
++        assert!(publish(&p, b"ours", Publish::Replace(b"base")).is_err());
++        assert_eq!(fs::read(&p).unwrap(), b"base");
++    }
++}
++
++#[cfg(test)]
++mod accepted_work {
++    use super::*;
++    #[test]
++    fn restriction_after_exchange() {
++        let p = std::env::temp_dir().join("restrict.txt");
++        fs::write(&p, "original").unwrap();
++        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
++        let result = publish_with_hook(
++            &p,
++            b"private",
++            Publish::Replace(b"original"),
++            |_| Ok(()),
++            || fs::set_permissions(&p, fs::Permissions::from_mode(0o600)),
++        );
++        assert_eq!(p.metadata().unwrap().mode() & 0o777, 0o600);
++        assert_eq!(fs::read(&p).unwrap(), b"private");
++        assert!(result.is_err());
++    }
++
++    #[test]
++    fn changed_stage_never_reports_success() {
++        let dir = std::env::temp_dir().join("staged-new");
++        fs::create_dir(&dir).unwrap();
++        let path = dir.join("new.txt");
++        let result = publish_inner(&path, b"mine", Publish::New, || {
++            let stage = fs::read_dir(&dir)?.next().unwrap()?.path();
++            fs::write(stage, b"other")
++        });
++        assert!(result.is_err());
++        assert!(!path.exists());
++        assert_eq!(
++            fs::read(fs::read_dir(dir).unwrap().next().unwrap().unwrap().path()).unwrap(),
++            b"other"
++        );
++    }
++}
+--- a/slowdesktop/src/desktop.rs
++++ b/slowdesktop/src/desktop.rs
+@@ -112,6 +112,7 @@
+     show_about: bool,
+     /// Show shutdown dialog
+     show_shutdown: bool,
++    shutdown_message: Option<String>,
+     /// Status message (bottom of screen)
+     status_message: String,
+     /// Status message timestamp
+@@ -303,6 +304,7 @@
+             hovered_icon: None,
+             show_about: false,
+             show_shutdown: false,
++            shutdown_message: None,
+             status_message: "welcome to slowOS v0.2.4".to_string(),
+             status_time: Instant::now(),
+             frame_count: 0,
+@@ -1324,6 +1326,18 @@
+         if let Some(r) = &resp { slowcore::dither::draw_window_shadow_large(ctx, r.response.rect); }
+     }
+ 
++    // Never automatically resume poweroff after a delayed or cancelled close.
++    // Keep the exclusive guard through the actual shutdown operation.
++    fn writer_clearance(&mut self)->Option<slowcore::write_shutdown::Clearance>{
++        match slowcore::write_shutdown::request_or_lock(){
++            Ok(Some(guard)) if !self.process_manager.has_writer()=>return Some(guard),
++            Ok(_)=>self.shutdown_message=Some("Finish closing all slowWrite windows, then try again. Cancel here to stay on the desktop.".into()),
++            Err(e)=>self.shutdown_message=Some(format!("Shutdown paused. Could not check slowWrite windows. {e}")),
++        }
++        self.show_shutdown=true;
++        None
++    }
++
+     /// Draw the shutdown confirmation dialog
+     fn draw_shutdown(&mut self, ctx: &Context) {
+         if !self.show_shutdown {
+@@ -1337,6 +1351,7 @@
+             .show(ctx, |ui| {
+                 ui.vertical_centered(|ui| {
+                     ui.add_space(8.0);
++                    if let Some(message)=&self.shutdown_message{ui.label(message);}
+                     let running = self.process_manager.running_count();
+                     if running > 0 {
+                         ui.label(format!(
+@@ -1344,7 +1359,7 @@
+                             running,
+                             if running == 1 { " is" } else { "s are" }
+                         ));
+-                        ui.label("these will be closed.");
++                        ui.label("slowWrite will ask about unsaved changes.");
+                     } else {
+                         ui.label("choose an action:");
+                     }
+@@ -1353,9 +1368,11 @@
+                 ui.horizontal(|ui| {
+                     if ui.button("cancel").clicked() {
+                         self.show_shutdown = false;
++                        self.shutdown_message=None;
+                     }
+                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                         if ui.button("shut down").clicked() {
++                            let Some(_guard)=self.writer_clearance() else{return};
+                             self.process_manager.shutdown_all();
+                             if std::path::Path::new("/sbin/poweroff").exists() {
+                                 let _ = std::process::Command::new("/sbin/poweroff").spawn();
+@@ -1363,6 +1380,7 @@
+                             std::process::exit(0);
+                         }
+                         if ui.button("restart").clicked() {
++                            let Some(_guard)=self.writer_clearance() else{return};
+                             self.process_manager.shutdown_all();
+                             // Try system reboot first (for embedded/buildroot)
+                             if std::path::Path::new("/sbin/reboot").exists() {
+@@ -1950,6 +1968,9 @@
+ impl eframe::App for DesktopApp {
+     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+         self.repaint.begin_frame(ctx);
++        if ctx.input(|i|i.viewport().close_requested()) && self.writer_clearance().is_none(){
++            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
++        }
+ 
+         // Report a live event loop only after the first frame returned.
+         #[cfg(target_os = "linux")]
+--- a/slowdesktop/src/process_manager.rs
++++ b/slowdesktop/src/process_manager.rs
+@@ -338,11 +338,16 @@
+         exited
+     }
+ 
+-    /// Shut down all running applications gracefully
++    pub fn has_writer(&self)->bool {
++        self.children.keys().any(|key|key=="slowwrite" || key.starts_with("slowwrite_"))
++    }
++
++    /// Editors must complete their own close lifecycle, even during Drop.
+     pub fn shutdown_all(&mut self) {
+         let binaries: Vec<String> = self.children.keys().cloned().collect();
+ 
+         for binary in &binaries {
++            if binary=="slowwrite" || binary.starts_with("slowwrite_"){continue;}
+             if let Some(mut state) = self.children.remove(binary) {
+                 // Send termination signal
+                 if let Err(e) = state.child.kill() {
+@@ -372,9 +377,9 @@
+             }
+         }
+ 
+-        // Reset all running states
++        let writer_running=self.has_writer();
+         for app in &mut self.apps {
+-            app.running = false;
++            app.running = app.binary=="slowwrite" && writer_running;
+         }
+     }
+ 
+@@ -386,6 +391,7 @@
+     /// Only stop the exact single-instance child that produced the marker.
+     /// Reap it before dropping the handle so a dead child cannot linger.
+     pub fn stop_idle_child(&mut self, binary: &str, pid: u32, idle: Duration) -> bool {
++        if binary=="slowwrite" || binary.starts_with("slowwrite_"){return false;}
+         let Some(state) = self.children.get_mut(binary) else { return false };
+         if state.child.id() != pid || state.started_at.elapsed() < idle
+             || !matches!(state.child.try_wait(), Ok(None))
+@@ -508,3 +514,17 @@
+     assert_eq!(pm.running_count(), 0);
+     assert!(!pm.apps().iter().any(|a| a.binary == "credits" && a.running));
+ }
++
++#[cfg(unix)]
++#[test]
++fn shutdown_leaves_writer_alive(){
++    let mut pm=ProcessManager::new();
++    let child=Command::new("/bin/sleep").arg("10").spawn().unwrap();
++    pm.children.insert("slowwrite_1".into(),ProcessState{child,started_at:Instant::now()});
++    pm.shutdown_all();
++    assert!(pm.has_writer());
++    let editor=&mut pm.children.get_mut("slowwrite_1").unwrap().child;
++    assert!(editor.try_wait().unwrap().is_none());
++    editor.kill().unwrap();
++    editor.wait().unwrap();
++}
+--- a/slowwrite/src/app.rs
++++ b/slowwrite/src/app.rs
+@@ -5,6 +5,8 @@
+ 
+ #[path="session.rs"]
+ mod session;
++#[path="span_history.rs"]
++mod span_history;
+ use session::Choice;
+ use crate::document::{Document, SpanKind};
+ use egui::{Align2, Context, Id, Key};
+@@ -130,6 +132,8 @@
+     Save,
+ }
+ 
++enum FileAction { New, Open, OpenFile(PathBuf), Save, SaveAs }
++
+ /// Action deferred until user decides whether to save unsaved changes
+ #[derive(Clone)]
+ enum PendingAction {
+@@ -161,7 +165,17 @@
+ /// Application state
+ pub struct SlowWriteApp {
+     doc: Document,
++    // Preedit belongs to the input method, never to the saved document.
++    preedit: Option<String>,
++    cancel_commit: bool,
++    inline_history: span_history::InlineHistory,
+     file_path: Option<PathBuf>,
++    saved_bytes: Option<Vec<u8>>,
++    launch_file: Option<PathBuf>,
++    draft_warning: Option<String>,
++    file_actions: Vec<FileAction>,
++    quit_requested: bool,
++    pub(crate) window: Option<slowcore::write_shutdown::Window>,
+     file_title: String,
+     modified: bool,
+     recent_files: RecentFiles,
+@@ -219,6 +233,7 @@
+     prev_cursor_byte: usize,
+     /// Previous text length for detecting edits and adjusting spans
+     prev_text: String,
++    span_history: span_history::History,
+     /// Active block tag on current line (e.g. "h1", "h2", "h3", or empty)
+     cursor_line_tag: String,
+ 
+@@ -240,7 +255,16 @@
+ 
+         Self {
+             doc: Document::new(),
++            preedit: None,
++            cancel_commit: false,
++            inline_history: Default::default(),
+             file_path: None,
++            saved_bytes: None,
++            launch_file: None,
++            draft_warning: None,
++            file_actions: Vec::new(),
++            quit_requested: false,
++            window: None,
+             file_title: "untitled".to_string(),
+             modified: false,
+             recent_files,
+@@ -291,6 +315,7 @@
+             cursor_in_underline: false,
+             prev_cursor_byte: usize::MAX,
+             prev_text: String::new(),
++            span_history: Default::default(),
+ 
+             cursor_line_tag: String::new(),
+             cached_headings: Vec::new(),
+@@ -308,11 +333,12 @@
+     }
+ 
+     fn new_document(&mut self) {
++        if !self.clear_draft(){return;}
++        self.saved_bytes=None;
+         self.doc = Document::new();
+         self.file_path = None;
+         self.file_title = "untitled".to_string();
+         self.modified = false;
+-        self.clear_draft();
+         self.recovered = false;
+         self.view_mode = ViewMode::RichText;
+         self.reset_editor();
+@@ -371,7 +397,7 @@
+     }
+ 
+     fn display_title(&self) -> String {
+-        if let Some(error) = &self.recovery_error { return format!("{} — {}", error, self.file_title); }
++        if let Some(error) = &self.recovery_error { return format!("{} — {} *", error, self.file_title); }
+         if self.recovered { return format!("recovered — {} *", self.file_title); }
+         if self.modified {
+             format!("{}*", self.file_title)
+@@ -420,10 +446,10 @@
+                         let shift = modifiers.shift;
+                         match key {
+                             // File operations
+-                            Key::N if cmd => { handled = true; actions.push(Box::new(|s| s.request_new_document())); }
+-                            Key::O if cmd => { handled = true; actions.push(Box::new(|s| s.request_open_dialog())); }
+-                            Key::S if cmd && shift => { handled = true; actions.push(Box::new(|s| s.show_save_as_dialog())); }
+-                            Key::S if cmd => { handled = true; actions.push(Box::new(|s| s.save_document())); }
++                            Key::N if cmd => { handled = true; actions.push(Box::new(|s| s.file_actions.push(FileAction::New))); }
++                            Key::O if cmd => { handled = true; actions.push(Box::new(|s| s.file_actions.push(FileAction::Open))); }
++                            Key::S if cmd && shift => { handled = true; actions.push(Box::new(|s| s.file_actions.push(FileAction::SaveAs))); }
++                            Key::S if cmd => { handled = true; actions.push(Box::new(|s| s.file_actions.push(FileAction::Save))); }
+                             // Formatting
+                             Key::B if cmd => { handled = true; actions.push(Box::new(|s| s.pending_format = Some(FormatAction::ToggleSpan(SpanKind::Bold)))); }
+                             Key::I if cmd => { handled = true; actions.push(Box::new(|s| s.pending_format = Some(FormatAction::ToggleSpan(SpanKind::Italic)))); }
+@@ -493,6 +519,9 @@
+         let byte_start: usize = text.char_indices().nth(sel_start).map(|(i, _)| i).unwrap_or(text.len());
+         let byte_end: usize = text.char_indices().nth(sel_end).map(|(i, _)| i).unwrap_or(text.len());
+ 
++        if byte_start != byte_end {
++            self.inline_history.record(&self.doc);
++        }
+         self.doc.toggle_format(byte_start, byte_end, kind);
+         self.modified = true;
+     }
+@@ -538,6 +567,14 @@
+             }
+         };
+ 
++        // Wrapping a line edits two disjoint ranges. A single prefix/suffix
++        // diff would treat the entire styled line as deleted.
++        self.span_history.before_edit(text, &self.doc.spans);
++        self.inline_history = Default::default();
++        let (left, right) = existing_tag.as_ref().map_or((0, 0), |old| (old.len()+2, old.len()+3));
++        let remove = existing_tag.as_deref() == Some(tag);
++        let new_left = if remove { 0 } else { open_tag.len() };
++        let new_right = if remove { 0 } else { close_tag.len() };
+         if let Some(existing) = existing_tag {
+             let ex_open = format!("<{}>", existing);
+             let ex_close = format!("</{}>", existing);
+@@ -588,6 +625,25 @@
+             )));
+         }
+ 
++        // Keep runs on the inner text. Exclude newly inserted tags at
++        // run boundaries, including when a run covers the whole line.
++        let inner_start = line_start_byte + left;
++        let inner_end = line_end_byte - right;
++        let map = |pos: usize, start: bool| {
++            if pos < line_start_byte || (pos == line_start_byte && !start) { pos }
++            else if pos > line_end_byte || (pos == line_end_byte && start) {
++                pos - left - right + new_left + new_right
++            } else {
++                line_start_byte + new_left + pos.clamp(inner_start, inner_end) - inner_start
++            }
++        };
++        self.doc.spans.retain_mut(|span| {
++            span.start = map(span.start, true);
++            span.end = map(span.end, false);
++            span.start < span.end
++        });
++        self.prev_text.clone_from(&self.doc.text);
++        self.refresh_text_cache();
+         state.store(ctx, editor_id);
+         self.modified = true;
+     }
+@@ -682,7 +738,18 @@
+     }
+ 
+     /// Detect text changes and adjust formatting spans accordingly
+-    fn sync_spans_with_text(&mut self, _ctx: &Context) {
++    fn sync_spans_with_text(&mut self, ctx: &Context) {
++        self.inline_history = Default::default();
++        let history = ctx.input(|i| i.events.iter().rev().find_map(|event| match event {
++            egui::Event::Key { key: key @ (Key::Z | Key::Y), pressed: true, modifiers, .. }
++                if modifiers.command => Some(*key == Key::Y),
++            _ => None,
++        }));
++        if history.is_some_and(|redo| self.span_history.restore(&self.prev_text, &mut self.doc, redo)) {
++            self.prev_text.clone_from(&self.doc.text);
++            return;
++        }
++        self.span_history.before_edit(&self.prev_text, &self.doc.spans);
+         if self.doc.spans.is_empty() && self.doc.active_formats.is_empty() {
+             self.prev_text.clone_from(&self.doc.text);
+             return;
+@@ -748,12 +815,19 @@
+     }
+ 
+     fn replace_ranges(&mut self, range: std::ops::Range<usize>) {
++        // A byte-identical replacement has no TextEdit undo target. Leave
++        // its runs intact, including identical hits in a mixed-case search.
++        if self.find_matches[range.clone()].iter().all(|&(a,b)| self.doc.text[a..b] == self.replace_text) {
++            return;
++        }
++        self.inline_history = Default::default();
++        self.span_history.before_edit(&self.doc.text, &self.doc.spans);
+         let mut result = String::with_capacity(self.doc.text.len());
+         let mut previous = 0;
+         for &(start, end) in &self.find_matches[range] {
+             result.push_str(&self.doc.text[previous..start]);
+             let pos = result.len();
+-            if !self.doc.spans.is_empty() {
++            if self.doc.text[start..end] != self.replace_text && !self.doc.spans.is_empty() {
+                 self.doc.after_delete(pos, end - start);
+                 if !self.replace_text.is_empty() {
+                     self.doc.after_insert(pos, self.replace_text.len());
+@@ -867,12 +941,18 @@
+             action = window_control_buttons(ui);
+             ui.menu_button("file", |ui| {
+                 if ui.button("new        Cmd+n").clicked() {
+-                    self.request_new_document();
++                    self.file_actions.push(FileAction::New);
+                     ui.close_menu();
+                 }
+                 if ui.button("open...    Cmd+o").clicked() {
+-                    self.request_open_dialog();
++                    self.file_actions.push(FileAction::Open);
+                     ui.close_menu();
++                }
++                if let Some(path)=self.launch_file.clone(){
++                    if ui.button(format!("open requested file — {}",path.display())).clicked(){
++                        self.file_actions.push(FileAction::OpenFile(path));
++                        ui.close_menu();
++                    }
+                 }
+                 ui.menu_button("open recent", |ui| {
+                     if self.recent_files.files.is_empty() {
+@@ -884,7 +964,7 @@
+                                 .map(|n| n.to_string_lossy().to_string())
+                                 .unwrap_or("unknown".to_string());
+                             if ui.button(&name).clicked() {
+-                                self.request_open_file(path);
++                                self.file_actions.push(FileAction::OpenFile(path));
+                                 ui.close_menu();
+                             }
+                         }
+@@ -892,11 +972,11 @@
+                 });
+                 ui.separator();
+                 if ui.button("save       Cmd+s").clicked() {
+-                    self.save_document();
++                    self.file_actions.push(FileAction::Save);
+                     ui.close_menu();
+                 }
+                 if ui.button("save as... Shift+Cmd+s").clicked() {
+-                    self.show_save_as_dialog();
++                    self.file_actions.push(FileAction::SaveAs);
+                     ui.close_menu();
+                 }
+             });
+@@ -1068,10 +1148,183 @@
+             self.show_about || self.show_shortcuts || self.choice.is_some()
+     }
+ 
++    fn run_file_actions(&mut self, ctx: &Context) {
++        for action in std::mem::take(&mut self.file_actions) {
++            if self.modal() { break; }
++            match action {
++                FileAction::New=>self.request_new_document(),
++                FileAction::Open=>self.request_open_dialog(),
++                FileAction::OpenFile(path)=>self.request_open_file(path),
++                FileAction::Save=>self.save_document(),
++                FileAction::SaveAs=>self.show_save_as_dialog(),
++            }
++            ctx.request_repaint();
++        }
++    }
++
++    // A frame can contain edits on both sides of a shortcut. Let TextEdit
++    // process each prefix with its real selection, IME and undo state, then
++    // run the command before the remaining input reaches the visible editor.
++    fn split_file_shortcuts(&mut self, ctx: &Context) {
++        let editor = Id::new("editor");
++        if !ctx.memory(|m| m.has_focus(editor)) { return; }
++        let mut batch = 0;
++        while !self.modal() {
++            let tail = ctx.input_mut(|i| {
++                let index = i.events.iter().position(|e| matches!(e,
++                    egui::Event::Key { key: Key::S | Key::N | Key::O | Key::B | Key::I | Key::U |
++                        Key::Num1 | Key::Num2 | Key::Num3, pressed: true, modifiers, .. }
++                        if modifiers.command
++                ))?;
++                if !i.events[index+1..].iter().any(|e| matches!(e,
++                    egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Cut |
++                    egui::Event::CompositionStart | egui::Event::CompositionUpdate(_) |
++                    egui::Event::CompositionEnd(_) | egui::Event::Key { pressed:true, .. }
++                )) { return None; }
++                Some(i.events.split_off(index+1))
++            });
++            let Some(tail) = tail else { break };
++            self.handle_keyboard(ctx);
++            if ctx.input(|i| !i.events.is_empty()) {
++                let id = editor.with(("prefix", batch));
++                if let Some(state) = egui::TextEdit::load_state(ctx, editor) {
++                    state.store(ctx, id);
++                }
++                ctx.memory_mut(|m| m.request_focus(id));
++                let mut ui = egui::Ui::new(ctx.clone(), egui::LayerId::background(), id.with("ui"),
++                    ctx.available_rect(), egui::Rect::NOTHING);
++                self.editor_pass(&mut ui, id);
++                if let Some(state) = egui::TextEdit::load_state(ctx, id) {
++                    state.store(ctx, editor);
++                    egui::text_edit::TextEditState::default().store(ctx, id);
++                }
++                ctx.memory_mut(|m| m.request_focus(editor));
++            }
++            // A format-only prefix has no events left after handle_keyboard.
++            // Commit it before Save, and schedule recovery before prev_text
++            // can hide a dirty prefix from the visible editor pass.
++            let formatting = self.pending_format.is_some();
++            let edited = self.finish_editor_pass(ctx);
++            if self.modified && (edited || formatting) {
++                self.checkpoint_due = Some(0.);
++            }
++            self.run_file_actions(ctx);
++            ctx.input_mut(|i| i.events = tail);
++            batch += 1;
++        }
++    }
++
++    // TextEdit returns a selection in the new text. Reconcile the old
++    // spans first, then apply the command at those new coordinates.
++    fn finish_editor_pass(&mut self, ctx: &Context) -> bool {
++        let edited = self.doc.text != self.prev_text;
++        if edited {
++            self.refresh_text_cache();
++            self.sync_spans_with_text(ctx);
++        }
++        self.apply_pending_format(ctx);
++        let block_edit = self.doc.text != self.prev_text;
++        if block_edit {
++            self.refresh_text_cache();
++            self.sync_spans_with_text(ctx);
++        }
++        edited || block_edit
++    }
++
++    fn cancel_preedit(&mut self) {
++        if self.preedit.take().is_some() {
++            self.cancel_commit = true;
++        }
++    }
++
++    fn editor_events(&mut self, ctx: &Context, id: Id) {
++        use egui::Event;
++        // Start a fresh undo group for a committed composition. Without
++        // this, rapid typing just before preedit can be undone with it.
++        if ctx.input(|i| i.events.iter().any(|e|
++            matches!(e, Event::CompositionEnd(value) if !value.is_empty()))) {
++            if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
++                if let Some(range) = state.cursor.char_range() {
++                    let mut undo = state.undoer();
++                    undo.add_undo(&(range, self.doc.text.clone()));
++                    state.set_undoer(undo);
++                    state.store(ctx, id);
++                }
++            }
++        }
++        let mut mutation = false;
++        ctx.input_mut(|input| {
++            input.events.retain_mut(|event| {
++                match event {
++                    Event::CompositionStart => {
++                        self.cancel_commit = false;
++                        self.preedit = Some(String::new());
++                        return false;
++                    }
++                    Event::CompositionUpdate(mark) => {
++                        if !self.cancel_commit {
++                            self.preedit = Some(mark.clone());
++                        }
++                        return false;
++                    }
++                    Event::CompositionEnd(value) => {
++                        self.preedit = None;
++                        if std::mem::take(&mut self.cancel_commit) || value.is_empty() {
++                            return false;
++                        }
++                        // One real TextEdit edit, with the original selection
++                        // and undo history intact even after an empty update.
++                        *event = Event::Text(std::mem::take(value));
++                        mutation = true;
++                    }
++                    Event::Key { key, pressed: true, modifiers, .. }
++                        if modifiers.command && matches!(key, Key::Z | Key::Y) && !mutation => {
++                        self.cancel_preedit();
++                        if self.inline_history.restore(&mut self.doc, *key == Key::Y) {
++                            self.modified = true;
++                            self.checkpoint_due = Some(0.);
++                            return false;
++                        }
++                        mutation = true;
++                    }
++                    Event::Text(_) | Event::Cut | Event::Paste(_) => {
++                        self.cancel_preedit();
++                        mutation = true;
++                    }
++                    Event::PointerButton { pressed: true, .. } |
++                    Event::Key { pressed: true, key: Key::Escape | Key::ArrowLeft |
++                        Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home |
++                        Key::End | Key::Backspace | Key::Delete | Key::Enter, .. } => {
++                        self.cancel_preedit();
++                        mutation = true;
++                    }
++                    _ => {}
++                }
++                true
++            });
++        });
++    }
++
+     fn render_editor(&mut self, ui: &mut egui::Ui) {
+-        if self.modal() { ui.set_enabled(false); ui.memory_mut(|m|m.surrender_focus(Id::new("editor"))); }
++        self.editor_pass(ui, Id::new("editor"));
++    }
++
++    fn editor_pass(&mut self, ui: &mut egui::Ui, editor_id: Id) {
++        if self.modal() { ui.set_enabled(false); ui.memory_mut(|m|m.surrender_focus(editor_id)); }
+         if std::mem::take(&mut self.reset_history) {
+-            egui::text_edit::TextEditState::default().store(ui.ctx(), Id::new("editor"));
++            egui::text_edit::TextEditState::default().store(ui.ctx(), editor_id);
++        }
++        if !self.modal() && ui.memory(|m| m.has_focus(editor_id)) {
++            self.editor_events(ui.ctx(), editor_id);
++        } else {
++            self.cancel_preedit();
++            // Prevent a focus-acquiring click in this pass from forwarding
++            // provisional text directly into TextEdit. Find has run already.
++            if !self.modal() {
++                ui.input_mut(|i| i.events.retain(|e| !matches!(e,
++                    egui::Event::CompositionStart | egui::Event::CompositionUpdate(_) |
++                    egui::Event::CompositionEnd(_))));
++            }
+         }
+         let available = ui.available_size();
+         let font_size = (Scale::BODY + 2.0) * self.zoom;
+@@ -1109,12 +1362,22 @@
+             .auto_shrink([false, false])
+             .show(ui, |ui| {
+                 let output = egui::TextEdit::multiline(&mut self.doc.text)
+-                    .id(Id::new("editor"))
++                    .id(editor_id)
+                     .layouter(&mut layouter)
+                     .desired_width(available.x)
+                     .desired_rows((available.y / 22.0).max(4.0) as usize)
+                     .frame(false)
+                     .show(ui);
++
++                if let (Some(mark), Some(cursor)) = (&self.preedit, output.cursor_range) {
++                    if !mark.is_empty() {
++                        let caret = output.galley.pos_from_cursor(&cursor.primary);
++                        let at = output.galley_pos + caret.left_bottom().to_vec2();
++                        egui::show_tooltip_at(ui.ctx(), editor_id.with("preedit"), Some(at), |ui| {
++                            ui.label(egui::RichText::new(mark).underline());
++                        });
++                    }
++                }
+ 
+                 // Scroll to heading position when outline item was clicked
+                 if let Some(byte_off) = pending_scroll {
+@@ -1157,11 +1420,11 @@
+                             if let Some(pfx) = prefix {
+                                 self.doc.text.insert_str(byte_pos, pfx);
+                                 // Move cursor past the inserted prefix
+-                                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), Id::new("editor")) {
++                                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
+                                     state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+                                         egui::text::CCursor::new(cursor_char + pfx.chars().count()),
+                                     )));
+-                                    state.store(ui.ctx(), Id::new("editor"));
++                                    state.store(ui.ctx(), editor_id);
+                                 }
+                             }
+                         }
+@@ -1507,7 +1770,7 @@
+                 ui.add_space(8.0);
+                 ui.horizontal(|ui| {
+                     if ui.button("don't save").clicked() {
+-                        self.clear_draft();
++                        if !self.clear_draft(){return;}
+                         self.close_confirmed = true;
+                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                     }
+@@ -1540,8 +1803,12 @@
+ }
+ 
+ impl SlowWriteApp {
+-    #[cfg(target_os="macos")]
+-    fn request_quit(&mut self, ctx:&Context) {
++    fn request_quit(&mut self,ctx:&Context) {
++        self.quit_requested=true;
++        ctx.request_repaint();
++    }
++
++    fn finish_quit(&mut self, ctx:&Context) {
+         if self.modified {
+             self.focus_mode = false;
+             self.show_save_before_open = false;
+@@ -1557,15 +1824,31 @@
+ 
+     fn draw(&mut self, ctx: &Context) {
+         self.repaint.begin_frame(ctx);
++        if let Some(window)=self.window.as_mut(){
++            ctx.request_repaint_after(std::time::Duration::from_secs(1));
++            if window.requested(){
++                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
++                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
++                self.request_quit(ctx);
++            }
++        }
+         #[cfg(target_os="macos")]
+         if slowcore::mac_quit::take() {
+             self.request_quit(ctx);
+         }
+         if self.choice.is_some() {
++            if self.modified && (self.quit_requested || ctx.input(|i|i.viewport().close_requested())) {
++                self.checkpoint_due=Some(0.);
++            }
++            self.quit_requested=false;
+             self.prompt(ctx);
+             self.checkpoint(ctx,false);
+             if ctx.input(|i| i.viewport().close_requested()) {
+                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
++            }
++            if !self.modified && self.show_close_confirm && self.choice.is_none() {
++                self.close_confirmed=true;
++                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+             }
+             if self.choice.is_none() {ctx.request_repaint();}
+             self.repaint.end_frame(ctx);
+@@ -1584,6 +1867,7 @@
+             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+         }
++        if !self.modal() { self.split_file_shortcuts(ctx); }
+         if !self.modal() {
+             self.handle_keyboard(ctx);
+         }
+@@ -1594,7 +1878,7 @@
+         if let Some(path) = dropped.into_iter().next().filter(|_| !self.modal()) {
+             let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+             if ext == "txt" || ext == "html" || ext == "htm" || ext == "md" {
+-                self.request_open_file(path);
++                self.file_actions.push(FileAction::OpenFile(path));
+             }
+         }
+ 
+@@ -1663,13 +1947,7 @@
+             }
+ 
+             match win_action {
+-                WindowAction::Close => {
+-                    if self.modified {
+-                        self.show_close_confirm = true;
+-                    } else {
+-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+-                    }
+-                }
++                WindowAction::Close => self.request_quit(ctx),
+                 WindowAction::Minimize => {
+                     self.focus_mode = false;
+                     let title = if self.file_title == "untitled" {
+@@ -1687,13 +1965,7 @@
+             let mut win_action = WindowAction::None;
+             egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| { win_action = self.render_menu_bar(ui); });
+             match win_action {
+-                WindowAction::Close => {
+-                    if self.modified {
+-                        self.show_close_confirm = true;
+-                    } else {
+-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+-                    }
+-                }
++                WindowAction::Close => self.request_quit(ctx),
+                 WindowAction::Minimize => {
+                     let title = if self.file_title == "untitled" {
+                         "slowWrite".to_string()
+@@ -1720,6 +1992,17 @@
+                     ui.centered_and_justified(|ui| { ui.label(self.display_title()); });
+                 });
+             });
++            if self.draft_warning.is_some() || self.launch_file.is_some() {
++                egui::TopBottomPanel::top("launch_notice").show(ctx,|ui|{
++                    if let Some(warning)=&self.draft_warning {
++                        ui.label(warning);
++                        if ui.button("dismiss warning").clicked(){self.draft_warning=None;}
++                    }
++                    if let Some(path)=&self.launch_file {
++                        ui.label(format!("Also requested {}. Open it from File.", path.display()));
++                    }
++                });
++            }
+             egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+                 let words = self.doc.word_count();
+                 let chars = self.doc.char_count();
+@@ -1774,22 +2057,28 @@
+             if self.show_shortcuts { self.render_shortcuts(ctx); }
+         }
+ 
+-        if self.show_file_browser { self.render_file_browser(ctx); } else {
+-            if self.show_close_confirm { self.render_close_confirm(ctx); }
+-            else if self.show_save_before_open { self.render_save_before_open(ctx); }
+-        }
+         // Apply pending format after editor is shown (so TextEdit state exists)
+         let formatting = self.pending_format.is_some();
+-        self.apply_pending_format(ctx);
+-
+-        // Sync formatting spans with text changes
+-        let text_changed = self.doc.text != self.prev_text;
+-        if text_changed { self.refresh_text_cache(); }
+-        if text_changed { self.sync_spans_with_text(ctx); }
++        let text_changed = self.finish_editor_pass(ctx);
+         if self.view_mode == ViewMode::RichText {
+             self.update_cursor_formatting(ctx, text_changed);
+         }
+ 
++        // TextEdit and span reconciliation must finish before changing file identity.
++        self.run_file_actions(ctx);
++        let native_close=ctx.input(|i|i.viewport().close_requested());
++        if !self.close_confirmed && (std::mem::take(&mut self.quit_requested)||native_close) {
++            if self.modified || self.choice.is_some() {
++                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
++            }
++            if self.modified || !native_close {self.finish_quit(ctx);}
++            ctx.request_repaint();
++        }
++        if self.choice.is_none(){
++            if self.show_file_browser { self.render_file_browser(ctx); }
++            else if self.show_close_confirm { self.render_close_confirm(ctx); }
++            else if self.show_save_before_open { self.render_save_before_open(ctx); }
++        }
+         if !self.modified && self.show_close_confirm && !self.close_confirmed {
+             self.close_confirmed = true;
+             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+@@ -1800,13 +2089,6 @@
+         self.checkpoint(ctx, text_changed || formatting || self.view_mode != old_mode || (!old_modified && self.modified));
+         if self.show_find && std::mem::take(&mut self.jump_pending) {
+             self.jump_to_find_match(ctx);
+-        }
+-
+-        if ctx.input(|i| i.viewport().close_requested()) {
+-            if self.modified && !self.close_confirmed {
+-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+-                self.show_close_confirm = true;
+-            }
+         }
+ 
+         self.repaint.end_frame(ctx);
+@@ -1928,6 +2210,30 @@
+     }
+ 
+     #[test]
++    fn quit_with_queued_text_checkpoints_before_prompt(){
++        let mut s=Session::plain("initial");
++        let path=std::env::temp_dir().join(format!("before-quit-{}.txt",std::process::id()));
++        s.app.save_as(path.clone());
++        assert!(!s.app.modified);
++        let dir=path.with_extension("drafts");
++        s.app.recovery=crate::recovery::Recovery::in_dir(dir.clone());
++        s.app.request_quit(&s.ctx);
++        let output=s.frame(vec![Event::Text("終".into())]);
++        assert!(!output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::Close));
++        assert!(s.app.modified && s.app.show_close_confirm && !s.app.close_confirmed);
++        assert!(s.app.checkpoint_due.is_none() && s.app.recovery_error.is_none());
++        drop(s);
++        let mut next=SlowWriteApp::initial();
++        next.recovery=crate::recovery::Recovery::in_dir(dir);
++        next.start(Some(path.clone()));
++        assert_eq!(next.doc.text,"initial終");
++        assert_eq!(next.launch_file.as_ref(),Some(&path));
++        assert!(next.display_title().contains("recovered") && next.display_title().contains('*'));
++        assert!(next.file_path.is_none() && next.modified);
++        assert_eq!(std::fs::read_to_string(&path).unwrap(),"initial");
++    }
++
++    #[test]
+     fn cmd_f_single_japanese_character_keeps_unsaved_text() {
+         let mut s = Session::plain("abc 日本語");
+         s.command(Key::F, false);
+@@ -2011,4 +2317,5 @@
+         assert_eq!(s.app.doc.text,"alpha beta alpha");
+         assert!(s.app.modified);
+     }
++    include!("preservation_tests.rs");
+ }
+--- a/slowwrite/src/document.rs
++++ b/slowwrite/src/document.rs
+@@ -196,16 +196,8 @@
+         self.active_formats = at_pos;
+     }
+ 
+-    /// Bake formatting spans into HTML for saving.
+-    pub fn plain_text(&self) -> String {
+-        self.text.split('\n').map(|line| {
+-            for tag in ["p","h1","h2","h3","h4","h5","h6"] {
+-                if let Some(inner) = line.strip_prefix(&format!("<{tag}>"))
+-                    .and_then(|s| s.strip_suffix(&format!("</{tag}>"))) { return inner; }
+-            }
+-            line
+-        }).collect::<Vec<_>>().join("\n")
+-    }
++    // Block markup is part of the editable text. Only span metadata is disposable.
++    pub fn plain_text(&self) -> String { self.text.clone() }
+ 
+     pub fn plain_html(text: &str) -> String {
+         Self::from_text(text.into()).to_html()
+@@ -213,6 +205,12 @@
+ 
+     fn escape(text: &str) -> String {
+         text.replace('&', "&amp;").replace('<',"&lt;").replace('>',"&gt;").replace('\n', "<br>\n")
++    }
++
++    pub fn valid_spans(&self) -> bool {
++        self.spans.iter().all(|s| {
++            s.start < s.end && self.text.get(s.start..s.end).is_some()
++        })
+     }
+ 
+     pub fn to_html(&self) -> String {
+--- a/slowwrite/src/main.rs
++++ b/slowwrite/src/main.rs
+@@ -13,7 +13,14 @@
+ use eframe::NativeOptions;
+ 
+ fn main() -> eframe::Result<()> {
+-    let initial_file = std::env::args().nth(1).map(std::path::PathBuf::from);
++    let initial_file = std::env::args_os().nth(1).map(std::path::PathBuf::from);
++    let window=match slowcore::write_shutdown::Window::register(){
++        Ok(window)=>window,
++        Err(e)=>{
++            eprintln!("Cannot register a safe slowWrite session. {e}");
++            return Ok(());
++        }
++    };
+ 
+     let mut viewport = egui::ViewportBuilder::default()
+         .with_inner_size([600.0, 440.0])
+@@ -40,6 +47,7 @@
+             let mut app = SlowWriteApp::new(cc);
+             #[cfg(target_os="macos")]
+             slowcore::mac_quit::install(&cc.egui_ctx);
++            app.window=Some(window);
+             app.start(initial_file);
+             Box::new(app)
+         }),
+--- /dev/null
++++ b/slowwrite/src/preservation_tests.rs
+@@ -0,0 +1,423 @@
++mod preservation {
++    use super::*;
++    use std::fs;
++
++    fn path(name: &str) -> PathBuf {
++        std::env::temp_dir().join(format!("preserve-{}-{name}", std::process::id()))
++    }
++
++    fn command(key: Key) -> Event {
++        Event::Key {
++            key,
++            physical_key: None,
++            pressed: true,
++            repeat: false,
++            modifiers: Modifiers::COMMAND,
++        }
++    }
++
++    #[test]
++    fn save_is_a_boundary_between_edits() {
++        let mut s = Session::plain("original");
++        let p = path("order.txt");
++        s.app.save_as(p.clone());
++        s.frame(vec![
++            Event::Text("日".into()),
++            command(Key::S),
++            Event::Text("後".into()),
++        ]);
++        assert_eq!(fs::read_to_string(&p).unwrap(), "original日");
++        assert_eq!(s.app.doc.text, "original日後");
++        assert!(s.app.modified);
++        s.frame(vec![
++            command(Key::S),
++            command(Key::N),
++            Event::Paste("new".into()),
++        ]);
++        assert_eq!(fs::read_to_string(p).unwrap(), "original日後");
++        assert_eq!(s.app.doc.text, "new");
++        assert!(s.app.modified && s.app.file_path.is_none());
++    }
++
++    #[test]
++    fn new_routes_following_input_to_blank_html_document() {
++        let mut s = Session::plain("original");
++        let p = path("new.txt");
++        s.app.save_as(p.clone());
++        s.frame(vec![command(Key::N), Event::Text("next".into())]);
++        assert_eq!(fs::read_to_string(p).unwrap(), "original");
++        assert_eq!(s.app.doc.text, "next");
++        assert!(s.app.file_path.is_none() && s.app.modified);
++        assert!(s.app.view_mode == ViewMode::RichText);
++        assert_eq!(s.app.suggest_filename(), "untitled.html");
++    }
++
++    #[test]
++    fn external_html_requires_a_new_destination() {
++        let p = path("original.html");
++        let initial = "<html><head><title>keep</title></head><body>text</body></html>";
++        fs::write(&p, initial).unwrap();
++        let mut app = SlowWriteApp::initial();
++        app.open_file(p.clone());
++        assert!(!app.modified);
++        app.save_document();
++        assert_eq!(fs::read_to_string(&p).unwrap(), initial);
++        assert!(matches!(app.choice, Some(Choice::Error(_))));
++        app.choose(usize::MAX);
++        app.doc.text.push('日');
++        app.modified = true;
++        app.save_as(p.clone());
++        assert!(app.modified && matches!(app.choice, Some(Choice::Error(_))));
++        app.choose(usize::MAX);
++        let copy = path("editable.html");
++        app.save_as(copy.clone());
++        assert!(!app.modified);
++        assert_eq!(fs::read_to_string(&p).unwrap(), initial);
++        app.open_file(copy.clone());
++        app.doc.text.push('本');
++        app.modified = true;
++        app.save_document();
++        assert!(!app.modified);
++        assert!(fs::read_to_string(copy).unwrap().contains("text日本"));
++    }
++
++    #[test]
++    fn undo_replacement_restores_partial_formatting_on_disk() {
++        let mut s = Session::plain("abcdef");
++        s.app.view_mode = ViewMode::RichText;
++        s.app.doc.toggle_format(1, 4, SpanKind::Bold);
++        let p = path("partial.html");
++        s.app.save_as(p.clone());
++        let before = fs::read_to_string(&p).unwrap();
++        assert!(before.contains("a<b>bcd</b>ef"));
++        s.time += 2.;
++        s.frame(vec![]);
++        s.command(Key::A, false);
++        s.frame(vec![Event::Text("xyz".into())]);
++        s.time += 2.;
++        s.frame(vec![]);
++        s.command(Key::Z, false);
++        assert_eq!(s.app.doc.to_html(), before);
++        s.command(Key::Z, true);
++        assert_eq!(s.app.doc.text, "xyz");
++        s.command(Key::Z, false);
++        s.command(Key::S, false);
++        assert!(!s.app.modified);
++        assert_eq!(fs::read_to_string(p).unwrap(), before);
++    }
++
++    #[test]
++    fn discard_does_not_delete_a_substituted_draft() {
++        let mut s = Session::plain("original");
++        let dir = path("drafts");
++        s.app.recovery = crate::recovery::Recovery::in_dir(dir.clone());
++        s.app.request_quit(&s.ctx);
++        s.frame(vec![]);
++        let draft = fs::read_dir(&dir)
++            .unwrap()
++            .map(|e| e.unwrap().path())
++            .find(|p| p.extension().unwrap() == "json")
++            .unwrap();
++        let mut doc: serde_json::Value =
++            serde_json::from_slice(&fs::read(&draft).unwrap()).unwrap();
++        doc["text"] = "another draft".into();
++        let bytes = serde_json::to_vec(&doc).unwrap();
++        let other = dir.join("replacement");
++        fs::write(&other, &bytes).unwrap();
++        fs::rename(other, &draft).unwrap();
++        s.click_label("don't save", 0.);
++        assert!(s.app.modified && !s.app.close_confirmed);
++        assert_eq!(fs::read(&draft).unwrap(), bytes);
++        s.app
++            .recovery
++            .checkpoint(&s.app.doc, false, "kept")
++            .unwrap();
++        assert_eq!(fs::read(&draft).unwrap(), bytes);
++        drop(s);
++        assert_eq!(
++            crate::recovery::Recovery::in_dir(dir)
++                .abandoned()
++                .unwrap()
++                .len(),
++            2
++        );
++    }
++
++    #[test]
++    fn dirty_prefix_survives_new_cancel_and_relaunch() {
++        let mut s = Session::plain("old");
++        let dir = path("prefix");
++        s.app.recovery = crate::recovery::Recovery::in_dir(dir.clone());
++        s.time += 2.;
++        s.frame(vec![Event::Text("1".into())]);
++        s.time += 2.;
++        s.frame(vec![
++            Event::Text("A".into()),
++            command(Key::N),
++            Event::Text("B".into()),
++        ]);
++        assert!(s.app.show_save_before_open);
++        s.click_label("cancel", 0.);
++        assert_eq!(s.app.doc.text, "old1A");
++        drop(s);
++        let mut next = SlowWriteApp::initial();
++        next.recovery = crate::recovery::Recovery::in_dir(dir);
++        next.start(None);
++        assert!(next.recovered && next.modified);
++        assert_eq!(next.doc.text, "old1A");
++    }
++
++    #[test]
++    fn formatting_precedes_save_even_without_text_in_prefix() {
++        let mut s = Session::plain("abc");
++        s.app.view_mode = ViewMode::RichText;
++        let file = path("format.html");
++        s.app.save_as(file.clone());
++        s.command(Key::A, false);
++        s.frame(vec![
++            command(Key::B),
++            command(Key::S),
++            Event::Text("X".into()),
++        ]);
++        assert!(fs::read_to_string(file).unwrap().contains("<b>abc</b>"));
++        assert_eq!(s.app.doc.text, "X");
++        assert!(s.app.modified);
++    }
++
++    #[test]
++    fn identical_replace_all_preserves_runs_through_undo_and_save() {
++        let mut s = Session::plain("abc");
++        s.app.view_mode = ViewMode::RichText;
++        s.app.doc.toggle_format(0, 3, SpanKind::Bold);
++        let file = path("same.html");
++        s.app.save_as(file.clone());
++        let before = fs::read(&file).unwrap();
++        s.time += 2.;
++        s.frame(vec![]);
++        s.command(
++            if cfg!(target_os = "macos") {
++                Key::R
++            } else {
++                Key::H
++            },
++            false,
++        );
++        for (label, offset) in [("find:", 45.), ("replace:", 55.)] {
++            s.click_label(label, offset);
++            s.frame(vec![Event::Text("abc".into())]);
++        }
++        s.click_label("all", 0.);
++        s.frame(vec![]);
++        assert!(s.app.doc.has_format_at(0, SpanKind::Bold));
++        s.ctx.memory_mut(|m| m.request_focus(Id::new("editor")));
++        s.command(Key::Z, false);
++        s.command(Key::S, false);
++        assert!(!s.app.modified);
++        assert_eq!(fs::read(file).unwrap(), before);
++    }
++}
++
++mod accepted_work {
++    use super::*;
++    use std::{env::temp_dir, fs};
++
++    fn cmd(key: Key) -> Event {
++        Event::Key {
++            key,
++            physical_key: None,
++            pressed: true,
++            repeat: false,
++            modifiers: Modifiers::COMMAND,
++        }
++    }
++
++    fn composition(split: bool, mark: &str, name: &str) {
++        let mut s = Session::plain("draft");
++        let path = temp_dir().join(format!("{name}.txt"));
++        s.app.save_as(path.clone());
++        s.frame(vec![Event::Text(" accepted".into())]);
++        s.command(Key::A, false);
++        let mut events = vec![
++            Event::CompositionStart,
++            Event::CompositionUpdate(mark.into()),
++        ];
++        if split {
++            s.command(Key::S, false);
++        } else {
++            events.insert(0, cmd(Key::S));
++        }
++        s.frame(events);
++        assert_eq!(fs::read_to_string(&path).unwrap(), "draft accepted");
++        assert_eq!(s.app.doc.text, "draft accepted");
++        assert!(!s.app.modified);
++        s.frame(vec![
++            Event::CompositionUpdate(String::new()),
++            Event::CompositionEnd(String::new()),
++        ]);
++        assert_eq!(s.app.doc.text, "draft accepted");
++        s.command(Key::A, false);
++        s.frame(vec![
++            Event::CompositionStart,
++            Event::CompositionUpdate("仮".into()),
++            cmd(Key::S),
++        ]);
++        assert_eq!(fs::read_to_string(&path).unwrap(), "draft accepted");
++        s.frame(vec![Event::CompositionEnd("確定".into())]);
++        assert_eq!(s.app.doc.text, "確定");
++        assert!(s.app.modified);
++        s.command(Key::Z, false);
++        assert_eq!(s.app.doc.text, "draft accepted");
++    }
++
++    #[test]
++    fn save_preedit_batch() {
++        composition(false, "仮", "batch");
++    }
++    #[test]
++    fn save_preedit_split() {
++        composition(true, "仮", "split");
++    }
++    #[test]
++    fn save_preedit_empty() {
++        composition(false, "", "empty");
++    }
++
++    #[test]
++    fn preedit_close_cancel_recovers_committed_selection() {
++        let mut s = Session::plain("keep 日");
++        let d = temp_dir().join("ime-close");
++        s.app.recovery = crate::recovery::Recovery::in_dir(d.clone());
++        s.command(Key::A, false);
++        s.app.request_quit(&s.ctx);
++        s.frame(vec![
++            Event::CompositionStart,
++            Event::CompositionUpdate("暫".into()),
++        ]);
++        assert!(s.app.show_close_confirm);
++        s.click_label("cancel", 0.);
++        drop(s);
++        let mut next = SlowWriteApp::initial();
++        next.recovery = crate::recovery::Recovery::in_dir(d);
++        next.start(None);
++        assert!(next.recovered && next.modified);
++        assert_eq!(next.doc.text, "keep 日");
++    }
++
++    #[test]
++    fn commit_before_and_after_save() {
++        let mut s = Session::plain("abc");
++        let p = temp_dir().join("commits.txt");
++        s.app.save_as(p.clone());
++        s.frame(vec![
++            Event::CompositionStart,
++            Event::CompositionUpdate("x".into()),
++            Event::CompositionEnd("日".into()),
++            cmd(Key::S),
++            Event::CompositionStart,
++            Event::CompositionUpdate("y".into()),
++            Event::CompositionEnd("本".into()),
++        ]);
++        assert_eq!(fs::read_to_string(p).unwrap(), "abc日");
++        assert_eq!(s.app.doc.text, "abc日本");
++        assert!(s.app.modified);
++    }
++
++    #[test]
++    fn format_new_selection() {
++        for split in [true, false] {
++            let mut s = Session::plain("abc");
++            s.app.view_mode = ViewMode::RichText;
++            let p = temp_dir().join(format!("format-{split}.html"));
++            s.app.save_as(p.clone());
++            let events = vec![
++                Event::Text("日".into()),
++                cmd(Key::A),
++                cmd(Key::B),
++                cmd(Key::S),
++            ];
++            if split {
++                for e in events {
++                    s.frame(vec![e]);
++                }
++            } else {
++                s.frame(events);
++            }
++            assert!(fs::read_to_string(&p).unwrap().contains("<b>abc日</b>"));
++            assert!(!s.app.modified);
++            assert_eq!(s.app.doc.spans[0].end, "abc日".len());
++        }
++    }
++
++    #[test]
++    fn heading_keeps_inline_runs() {
++        let mut s = Session::plain("abc");
++        s.app.view_mode = ViewMode::RichText;
++        s.app.doc.toggle_format(1, 3, SpanKind::Bold);
++        for key in [Key::Num1, Key::Num2, Key::Num2] {
++            s.command(key, false);
++            assert!(s.app.doc.to_html().contains("a<b>bc</b>"));
++        }
++        assert_eq!(s.app.doc.text, "abc");
++    }
++
++    #[test]
++    fn inline_undo_redo() {
++        let mut s = Session::plain("abc");
++        s.app.view_mode = ViewMode::RichText;
++        s.time += 2.;
++        s.frame(vec![]);
++        s.command(Key::A, false);
++        s.command(Key::B, false);
++        s.command(Key::Z, false);
++        assert_eq!(s.app.doc.text, "abc");
++        assert!(s.app.doc.spans.is_empty());
++        s.command(Key::Z, true);
++        assert!(s.app.doc.to_html().contains("<b>abc</b>"));
++    }
++
++    #[test]
++    fn commit_cannot_follow_new_document() {
++        let mut s = Session::plain("old");
++        let p = temp_dir().join("old-ime.txt");
++        s.app.save_as(p.clone());
++        s.command(Key::A, false);
++        s.frame(vec![
++            Event::CompositionStart,
++            Event::CompositionUpdate("pending".into()),
++        ]);
++        s.command(Key::N, false);
++        s.frame(vec![Event::CompositionEnd("stale".into())]);
++        assert_eq!(fs::read_to_string(p).unwrap(), "old");
++        assert!(s.app.doc.text.is_empty() && !s.app.modified && s.app.file_path.is_none());
++        s.frame(vec![
++            Event::CompositionStart,
++            Event::CompositionEnd("new".into()),
++        ]);
++        assert_eq!(s.app.doc.text, "new");
++    }
++
++    #[test]
++    fn invalid_range_cannot_retire_a_valid_draft() {
++        let mut s = Session::plain("abc");
++        s.app.view_mode = ViewMode::RichText;
++        let d = temp_dir().join("invalid-range");
++        s.app.recovery = crate::recovery::Recovery::in_dir(d.clone());
++        s.app
++            .recovery
++            .checkpoint(&s.app.doc, true, "valid")
++            .unwrap();
++        s.app.doc.toggle_format(0, 4, SpanKind::Bold);
++        let p = temp_dir().join("invalid.html");
++        s.app.save_as(p.clone());
++        assert!(s.app.modified && matches!(s.app.choice, Some(Choice::Error(_))));
++        assert!(!p.exists());
++        drop(s);
++        assert_eq!(
++            crate::recovery::Recovery::in_dir(d)
++                .abandoned()
++                .unwrap()
++                .len(),
++            1
++        );
++    }
++}
+--- a/slowwrite/src/recovery.rs
++++ b/slowwrite/src/recovery.rs
+@@ -2,10 +2,14 @@
+ //! replacing the JSON checkpoint atomically must not release ownership.
+ use crate::document::{Document, FormatSpan, SpanKind};
+ use serde::{Deserialize, Serialize};
+-use slowcore::storage::atomic_write;
++use slowcore::write_storage::{
++    check_private_dir, lock_checkpoint, open_draft_lock, private_dir, publish_checkpoint,
++    read_regular, sync_parent,
++};
+ use std::fs::TryLockError;
+ use std::fs::{self, File};
+ use std::io::{self, ErrorKind};
++use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+ use std::path::{Path, PathBuf};
+ use std::time::{SystemTime, UNIX_EPOCH};
+ 
+@@ -29,55 +33,153 @@
+     spans: Vec<Span>,
+ }
+ 
++// A valid lock alone says nothing about a replacement at the JSON path.
++#[derive(PartialEq)]
++struct Revision(u64, u64, u64, i64, i64);
++
++fn revision(path: &Path) -> io::Result<Option<Revision>> {
++    match fs::symlink_metadata(path) {
++        Ok(m) if m.is_file() && m.nlink() == 1 => Ok(Some(Revision(
++            m.dev(),
++            m.ino(),
++            m.len(),
++            m.mtime(),
++            m.mtime_nsec(),
++        ))),
++        Ok(_) => Err(io::Error::other("Draft is not a single regular file")),
++        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
++        Err(e) => Err(e),
++    }
++}
++
+ struct Lease {
++    // Keep the exact last committed bytes. An in-place writer can preserve
++    // both the length and the modification timestamp of a different draft.
++    payload: Option<Vec<u8>>,
++    payload_lock: Option<File>,
++    revision: Option<Revision>,
+     path: PathBuf,
+     _lock: File,
+ }
+ 
+ impl Lease {
+     fn create(dir: &Path) -> io::Result<Self> {
+-        let mut builder = fs::DirBuilder::new();
+-        #[cfg(unix)]
+-        {
+-            use std::os::unix::fs::DirBuilderExt;
+-            builder.mode(0o700);
+-        }
+-        builder.recursive(true).create(dir)?;
++        private_dir(dir)?;
+         let stamp = SystemTime::now()
+             .duration_since(UNIX_EPOCH)
+             .unwrap_or_default()
+             .as_nanos();
+         for n in 0u64.. {
+             let path = dir.join(format!("draft-{stamp}-{}-{n}.json", std::process::id()));
+-            let lock = match File::create_new(path.with_extension("lock")) {
++            let lock = match File::options()
++                .create_new(true)
++                .read(true)
++                .write(true)
++                .mode(0o600)
++                .open(path.with_extension("lock"))
++            {
+                 Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                 other => other?,
+             };
+             lock.try_lock()?;
+             if path.try_exists()? {
+-                // Never reuse an orphaned payload, even if its old lock was lost.
++                // Leave this new lock beside the orphan for later recovery.
+                 continue;
+             }
+-            return Ok(Self { path, _lock: lock });
++            return Ok(Self {
++                path,
++                _lock: lock,
++                revision: None,
++                payload: None,
++                payload_lock: None,
++            });
+         }
+         unreachable!()
+     }
+ 
++    fn verify(&self) -> io::Result<()> {
++        let held = self._lock.metadata()?;
++        let named = fs::symlink_metadata(self.path.with_extension("lock"))?;
++        if !named.is_file()
++            || named.nlink() != 1
++            || (held.dev(), held.ino()) != (named.dev(), named.ino())
++        {
++            return Err(io::Error::other("Recovery lock changed"));
++        }
++        Ok(())
++    }
++
++    fn ensure_lock(&mut self) -> io::Result<()> {
++        match self.verify() {
++            Err(e) if e.kind() == ErrorKind::NotFound => {
++                // Re-establish only a missing name. Never adopt or remove
++                // another window's replacement lock, even if it is unlocked.
++                let lock = File::options()
++                    .create_new(true)
++                    .read(true)
++                    .write(true)
++                    .mode(0o600)
++                    .open(self.path.with_extension("lock"))?;
++                lock.try_lock()?;
++                self._lock = lock;
++                self.verify()
++            }
++            result => result,
++        }
++    }
++
++    fn verify_payload(&self) -> io::Result<()> {
++        self.verify_at(&self.path)
++    }
++
++    fn verify_at(&self, path: &Path) -> io::Result<()> {
++        if let Some(file) = &self.payload_lock {
++            let held = file.metadata()?;
++            let named = fs::symlink_metadata(path)?;
++            if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
++                return Err(io::Error::other("Checkpoint identity changed"));
++            }
++        }
++        if revision(path)? != self.revision
++            || match &self.payload {
++                Some(expected) => read_regular(path)? != *expected,
++                None => self.revision.is_some(),
++            }
++        {
++            return Err(io::Error::other(
++                "Draft changed outside slowWrite. Kept the other version.",
++            ));
++        }
++        Ok(())
++    }
++
+     fn claim(path: &Path) -> io::Result<Self> {
+-        let lock = File::options()
+-            .read(true)
+-            .write(true)
+-            .open(path.with_extension("lock"))?;
++        if !fs::symlink_metadata(path)?.is_file() {
++            return Err(io::Error::other("Not a regular draft"));
++        }
++        let payload_lock = lock_checkpoint(path)?;
++        let guard = path.with_extension("lock");
++        if let Ok(m) = fs::symlink_metadata(&guard) {
++            if !m.is_file() {
++                return Err(io::Error::other("Invalid draft lock"));
++            }
++        }
++        let lock = open_draft_lock(&guard)?;
+         lock.try_lock().map_err(|err| match err {
+             TryLockError::WouldBlock => {
+                 io::Error::new(ErrorKind::WouldBlock, "draft open in another window")
+             }
+             TryLockError::Error(e) => e,
+         })?;
+-        Ok(Self {
++        let lease = Self {
++            revision: revision(path)?,
++            payload: Some(read_regular(path)?),
++            payload_lock: Some(payload_lock),
+             path: path.to_owned(),
+             _lock: lock,
+-        })
++        };
++        lease.verify()?;
++        Ok(lease)
+     }
+ }
+ 
+@@ -105,12 +207,19 @@
+         }
+         #[cfg(not(test))]
+         Self {
+-            dir: slowcore::storage::config_dir("slowwrite").join("recovery"),
++            dir: slowcore::write_storage::state_dir()
++                .map(|p| p.join("recovery"))
++                .unwrap_or_default(),
+             current: None,
+         }
+     }
+ 
+     pub fn checkpoint(&mut self, doc: &Document, rich: bool, title: &str) -> io::Result<()> {
++        if !doc.valid_spans() {
++            return Err(io::Error::other(
++                "Cannot checkpoint an invalid formatting range",
++            ));
++        }
+         let draft = Draft {
+             title,
+             rich,
+@@ -122,21 +231,73 @@
+                 .collect(),
+         };
+         let data = serde_json::to_vec(&draft)?;
+-        let lease = match &self.current {
++        let lease = match &mut self.current {
+             Some(lease) => lease,
+             None => self.current.insert(Lease::create(&self.dir)?),
+         };
+-        atomic_write(&lease.path, &data)
++        if !check_private_dir(&self.dir)? {
++            return Err(io::Error::other("Recovery directory disappeared"));
++        }
++        // Check the previous bytes after staging and syncing the new file,
++        // immediately before publication. I/O failures retain the old lease.
++        let mut lost_ownership = false;
++        let path = lease.path.clone();
++        let result = publish_checkpoint(&path, &data, lease.revision.is_some(), || {
++            let check = lease.ensure_lock().and_then(|()| lease.verify_payload());
++            lost_ownership = check.is_err();
++            check
++        });
++        if lost_ownership {
++            self.current = None;
++            return result.map(drop);
++        }
++        lease.payload_lock = Some(result?);
++        lease.revision = revision(&lease.path)?;
++        lease.payload = Some(data);
++        Ok(())
+     }
+ 
+     pub fn clear(&mut self) -> io::Result<()> {
+-        // Detach first. Even on cleanup failure the next document gets a new slot.
+-        if let Some(lease) = self.current.take() {
+-            match fs::remove_file(&lease.path) {
+-                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+-                _ => {}
+-            }
+-            fs::remove_file(lease.path.with_extension("lock"))?;
++        if let Some(lease) = self.current.as_mut() {
++            if !check_private_dir(&self.dir)? {
++                return Err(io::Error::other("Recovery directory disappeared"));
++            }
++            if let Err(e) = lease.ensure_lock().and_then(|()| lease.verify_payload()) {
++                // Detach on lost ownership. Retry uses a fresh slot.
++                self.current = None;
++                return Err(e);
++            }
++            let path = lease.path.clone();
++            if lease.revision.is_some() {
++                // Move first so an intervening substitution cannot be
++                // silently unlinked. The payload lease follows the inode.
++                let parked = slowcore::write_storage::park_checkpoint(&path)?;
++                let retire = (|| -> io::Result<()> {
++                    sync_parent(&parked)?;
++                    lease.verify()?;
++                    lease.verify_at(&parked)?;
++                    fs::remove_file(&parked)
++                })();
++                if let Err(e) = retire {
++                    // Restore the original name only if it is still free.
++                    if slowcore::storage::rename_noreplace(&parked, &path).is_err() {
++                        self.current = None;
++                        return Err(io::Error::other(format!(
++                            "Check retained draft {}. {e}",
++                            parked.display()
++                        )));
++                    }
++                    return Err(e);
++                }
++            }
++            lease.revision = None;
++            lease.payload = None;
++            lease.payload_lock = None;
++            sync_parent(&path)?;
++            lease.verify()?;
++            fs::remove_file(path.with_extension("lock"))?;
++            self.current = None;
++            sync_parent(&path)?;
+         }
+         Ok(())
+     }
+@@ -151,44 +312,61 @@
+ 
+     /// Call on launch or explicit refresh. A displayed choice must be claimed
+     /// again on open as another window may have recovered it in the meantime.
++    #[cfg(test)]
+     pub fn abandoned(&self) -> io::Result<Vec<(PathBuf, String)>> {
+-        #[derive(Deserialize)]
+-        struct Header {
+-            title: String,
+-        }
+-        let entries = match fs::read_dir(&self.dir) {
+-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+-            result => result?,
+-        };
++        self.scan().map(|(items, _)| items)
++    }
++
++    pub fn scan(&self) -> io::Result<(Vec<(PathBuf, String)>, Vec<String>)> {
++        if !self.dir.is_absolute() {
++            return Err(io::Error::other("Recovery directory unavailable"));
++        }
++        if !check_private_dir(&self.dir)? {
++            return Ok((vec![], vec![]));
++        }
+         let mut choices = Vec::new();
+-        for entry in entries {
+-            let path = entry?.path();
++        let mut warnings = Vec::new();
++        for entry in fs::read_dir(&self.dir)? {
++            let path = match entry {
++                Ok(e) => e.path(),
++                Err(e) => {
++                    warnings.push(e.to_string());
++                    continue;
++                }
++            };
+             if !self.is_draft(&path) {
+                 continue;
+             }
+-            let _lease = match Lease::claim(&path) {
+-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::NotFound) => {
+-                    continue
+-                }
+-                result => result?,
+-            };
+-            let data = match fs::read(&path) {
+-                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+-                result => result?,
+-            };
+-            let title = serde_json::from_slice::<Header>(&data)
+-                .map(|h| h.title)
+-                .unwrap_or_else(|_| "unreadable draft".to_owned());
+-            let modified = path.metadata()?.modified()?;
+-            let age = modified.elapsed().unwrap_or_default().as_secs();
+-            let label = format!("{title} ({}m {}s ago)", age / 60, age % 60);
+-            choices.push((modified, path, label));
+-        }
+-        choices.sort_unstable_by_key(|(modified, _, _)| std::cmp::Reverse(*modified));
+-        Ok(choices
+-            .into_iter()
+-            .map(|(_, path, label)| (path, label))
+-            .collect())
++            let candidate = (|| -> io::Result<_> {
++                let lease = Lease::claim(&path)?;
++                let draft: Draft<String> =
++                    serde_json::from_slice(lease.payload.as_deref().unwrap())?;
++                let modified = path.metadata()?.modified()?;
++                let age = modified.elapsed().unwrap_or_default().as_secs();
++                let label = format!(
++                    "{} ({}m {}s ago, {} bytes) {}",
++                    draft.title,
++                    age / 60,
++                    age % 60,
++                    draft.text.len(),
++                    path.file_stem().unwrap_or_default().to_string_lossy()
++                );
++                Ok((modified, path.clone(), label))
++            })();
++            match candidate {
++                Ok(item) => choices.push(item),
++                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::NotFound) => {}
++                Err(e) => warnings.push(format!("Kept {}. {e}", path.display())),
++            }
++        }
++        choices.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
++        Ok((
++            choices
++                .into_iter()
++                .map(|(_, p, label)| (p, label))
++                .collect(),
++            warnings,
++        ))
+     }
+ 
+     pub fn recover(&mut self, path: &Path) -> io::Result<(Document, bool, String)> {
+@@ -198,8 +376,12 @@
+                 "cannot replace active draft",
+             ));
+         }
++        if !check_private_dir(&self.dir)? {
++            return Err(io::Error::other("Recovery directory disappeared"));
++        }
+         let lease = Lease::claim(path)?;
+-        let draft: Draft<String> = serde_json::from_slice(&fs::read(path)?)?;
++        let draft: Draft<String> = serde_json::from_slice(lease.payload.as_deref().unwrap())?;
++        lease.verify_payload()?;
+         let mut doc = Document::from_text(draft.text);
+         for Span(start, end, kind) in draft.spans {
+             // A stale format range must not prevent recovery of the text.
+@@ -219,7 +401,8 @@
+     #[test]
+     fn independent_windows_and_exclusive_recovery() -> io::Result<()> {
+         let dir = std::env::temp_dir().join(format!("slowwrite-drafts-{}", std::process::id()));
+-        fs::create_dir(&dir)?;
++        use std::os::unix::fs::DirBuilderExt;
++        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+         let window = || Recovery {
+             dir: dir.clone(),
+             current: None,
+@@ -252,7 +435,8 @@
+     #[test]
+     fn multiple_abandoned_drafts_are_independent() -> io::Result<()> {
+         let dir = std::env::temp_dir().join(format!("slowwrite-choices-{}", std::process::id()));
+-        fs::create_dir(&dir)?;
++        use std::os::unix::fs::DirBuilderExt;
++        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+         let window = || Recovery {
+             dir: dir.clone(),
+             current: None,
+@@ -277,7 +461,8 @@
+     #[test]
+     fn corrupt_draft_remains_and_cleanup_failure_detaches() -> io::Result<()> {
+         let dir = std::env::temp_dir().join(format!("slowwrite-corrupt-{}", std::process::id()));
+-        fs::create_dir(&dir)?;
++        use std::os::unix::fs::DirBuilderExt;
++        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+         let mut a = Recovery {
+             dir: dir.clone(),
+             current: None,
+@@ -295,4 +480,64 @@
+         assert_eq!(fs::read(&old)?, b"incomplete");
+         fs::remove_dir_all(dir)
+     }
+-}
++
++    #[test]
++    fn changed_bytes_with_restored_mtime_survive_clear_and_checkpoint() -> io::Result<()> {
++        for clear in [false, true] {
++            let dir =
++                std::env::temp_dir().join(format!("same-meta-{}-{clear}", std::process::id()));
++            let mut r = Recovery::in_dir(dir.clone());
++            let doc = Document::from_text("first".into());
++            r.checkpoint(&doc, false, "title")?;
++            let path = r.current.as_ref().unwrap().path.clone();
++            let stamp = path.metadata()?.modified()?;
++            let other = fs::read_to_string(&path)?.replace("first", "other");
++            fs::write(&path, &other)?;
++            File::options()
++                .write(true)
++                .open(&path)?
++                .set_modified(stamp)?;
++            assert!(if clear {
++                r.clear()
++            } else {
++                r.checkpoint(&doc, false, "title")
++            }
++            .is_err());
++            r.checkpoint(&doc, false, "retry")?;
++            r.clear()?;
++            assert_eq!(fs::read_to_string(path)?, other);
++            fs::remove_dir_all(dir)?;
++        }
++        Ok(())
++    }
++
++    #[test]
++    fn missing_lock_retries_but_replacement_lock_is_preserved() -> io::Result<()> {
++        let dir = std::env::temp_dir().join(format!("lock-retry-{}", std::process::id()));
++        let mut r = Recovery::in_dir(dir.clone());
++        let doc = Document::from_text("first".into());
++        r.checkpoint(&doc, false, "title")?;
++        let path = r.current.as_ref().unwrap().path.clone();
++        let lock = path.with_extension("lock");
++        fs::remove_file(&lock)?;
++        assert!(Recovery::in_dir(dir.clone()).abandoned()?.is_empty());
++        assert!(!lock.exists());
++        r.checkpoint(&Document::from_text("new".into()), false, "title")?;
++        assert!(fs::read_to_string(&path)?.contains("new"));
++        assert!(Recovery::in_dir(dir.clone()).abandoned()?.is_empty());
++        fs::remove_file(&lock)?;
++        r.clear()?;
++        assert!(!path.exists() && !lock.exists());
++        r.checkpoint(&doc, false, "title")?;
++        let old = r.current.as_ref().unwrap().path.clone();
++        let lock = old.with_extension("lock");
++        fs::remove_file(&lock)?;
++        fs::write(&lock, "other")?;
++        assert!(r.clear().is_err());
++        r.checkpoint(&doc, false, "retry")?;
++        r.clear()?;
++        assert_eq!(fs::read_to_string(lock)?, "other");
++        assert!(old.exists());
++        fs::remove_dir_all(dir)
++    }
++}
+--- a/slowwrite/src/session.rs
++++ b/slowwrite/src/session.rs
+@@ -1,11 +1,12 @@
+ //! File choices and local crash recovery for one editor window.
+ use super::*;
++use slowcore::write_storage::{publish, read_regular, Publish};
+ use std::path::Path;
+ 
+ pub(super) enum Choice {
+     Open(PathBuf, String),
+     Convert(PathBuf, ViewMode),
+-    Replace(PathBuf, ViewMode),
++    Replace(PathBuf, (ViewMode, Vec<u8>)),
+     Recover(Vec<(PathBuf, String)>),
+     Error(String),
+ }
+@@ -47,14 +48,24 @@
+ 
+ impl SlowWriteApp {
+     pub(crate) fn start(&mut self, file: Option<PathBuf>) {
+-        if let Some(file) = file {
+-            self.open_file(file);
+-            return;
+-        }
+-        match self.recovery.abandoned() {
+-            Ok(items) if items.len() == 1 => self.resume(&items[0].0),
+-            Ok(items) if !items.is_empty() => self.choice = Some(Choice::Recover(items)),
+-            Ok(_) => {}
++        // Keep an explicit launch target reachable without replacing a recovered buffer.
++        self.launch_file = file;
++        match self.recovery.scan() {
++            Ok((items, warnings)) => {
++                if items.len() == 1 {
++                    self.resume(&items[0].0);
++                } else if !items.is_empty() {
++                    self.choice = Some(Choice::Recover(items));
++                } else if let Some(path) = self.launch_file.take() {
++                    self.open_file(path);
++                }
++                if !warnings.is_empty() {
++                    self.draft_warning = Some(format!(
++                        "Some drafts need attention. {}",
++                        warnings.join(" ")
++                    ));
++                }
++            }
+             Err(e) => self.choice = Some(Choice::Error(format!("Could not check drafts: {e}"))),
+         }
+     }
+@@ -70,6 +81,7 @@
+                 };
+                 self.file_title = title;
+                 self.file_path = None;
++                self.saved_bytes = None;
+                 self.recovered = true;
+                 self.modified = true;
+                 self.reset_editor();
+@@ -79,6 +91,9 @@
+     }
+ 
+     pub(super) fn reset_editor(&mut self) {
++        self.cancel_preedit();
++        self.inline_history = Default::default();
++        self.span_history = Default::default();
+         self.prev_text.clone_from(&self.doc.text);
+         self.word_drag = WordDragState::new();
+         self.reset_history = true;
+@@ -87,14 +102,17 @@
+         self.refresh_text_cache();
+     }
+ 
+-    pub(super) fn clear_draft(&mut self) {
++    pub(super) fn clear_draft(&mut self) -> bool {
++        if let Err(e) = self.recovery.clear() {
++            self.choice = Some(Choice::Error(format!(
++                "Could not retire the draft. The document remains open. Retry before closing. {e}"
++            )));
++            return false;
++        }
+         self.checkpoint_due = None;
+         self.last_checkpoint = None;
+-        self.recovery_error = self
+-            .recovery
+-            .clear()
+-            .err()
+-            .map(|e| format!("Could not clear old draft: {e}"));
++        self.recovery_error = None;
++        true
+     }
+ 
+     pub(super) fn checkpoint(&mut self, ctx: &Context, changed: bool) {
+@@ -156,7 +174,13 @@
+     }
+ 
+     fn load(&mut self, path: PathBuf, raw: String, mode: ViewMode, detached: bool) {
+-        self.clear_draft();
++        if !self.clear_draft() {
++            return;
++        }
++        if self.launch_file.as_ref() == Some(&path) {
++            self.launch_file = None;
++        }
++        self.saved_bytes = (!detached).then(|| raw.as_bytes().to_vec());
+         self.recovered = false;
+         self.doc = match mode {
+             ViewMode::RichText => Document::from_html(&raw),
+@@ -188,9 +212,13 @@
+         let target = match (self.view_mode, extension(&path).as_str()) {
+             (ViewMode::RichText, "txt" | "rtf" | "md") => path.with_extension("html"),
+             (ViewMode::PlainText, "html" | "htm" | "rtf") => path.with_extension("txt"),
+-            _ => path,
+-        };
+-        self.write_document(target, self.view_mode, false);
++            (_, "html" | "htm" | "txt" | "md") => path,
++            _ => {
++                self.show_save_as_dialog();
++                return;
++            }
++        };
++        self.save_as(target);
+     }
+ 
+     pub(super) fn save_as(&mut self, mut path: PathBuf) {
+@@ -208,30 +236,63 @@
+                 return;
+             }
+         };
+-        if mode != self.view_mode {
++        if mode != self.view_mode || (mode == ViewMode::PlainText && !self.doc.spans.is_empty()) {
+             self.choice = Some(Choice::Convert(path, mode));
+         } else {
+-            self.write_document(path, mode, false);
+-        }
+-    }
+-
+-    fn write_document(&mut self, path: PathBuf, mode: ViewMode, confirmed: bool) {
++            self.write_document(path, mode, None);
++        }
++    }
++
++    fn write_document(&mut self, path: PathBuf, mode: ViewMode, confirmed: Option<Vec<u8>>) {
++        if !self.doc.valid_spans() {
++            self.choice = Some(Choice::Error(
++                "Invalid formatting range. The file and recovery draft were kept.".into()));
++            return;
++        }
+         let new_path = self.file_path.as_ref() != Some(&path);
+-        let converting = mode != self.view_mode;
++        let converting =
++            mode != self.view_mode || (mode == ViewMode::PlainText && !self.doc.spans.is_empty());
+         let content = match (self.view_mode, mode) {
+             (ViewMode::RichText, ViewMode::PlainText) => self.doc.plain_text(),
+             (_, ViewMode::PlainText) => self.doc.text.clone(),
+-            (ViewMode::PlainText, ViewMode::RichText) => Document::plain_html(&self.doc.text),
++            (ViewMode::PlainText, ViewMode::RichText) if self.doc.spans.is_empty() => {
++                Document::plain_html(&self.doc.text)
++            }
+             _ => self.doc.to_html(),
+         };
+-        let result = if (new_path || converting) && !confirmed {
+-            slowcore::storage::atomic_create(&path, content.as_bytes())
++        // Import supports only a subset of HTML. Never replace a richer
++        // source (even via Save As or a spelling alias) with that subset.
++        if mode == ViewMode::RichText {
++            let existing = confirmed.as_deref().or_else(|| {
++                if new_path { None } else { self.saved_bytes.as_deref() }
++            });
++            if let Some(bytes) = existing {
++                let lossless = std::str::from_utf8(bytes)
++                    .is_ok_and(|raw| Document::from_html(raw).to_html() == raw);
++                if !lossless {
++                    self.choice = Some(Choice::Error(
++                        "This HTML file contains formatting or source details slowWrite cannot preserve. The original is unchanged. Use Save As with a new name to save the editable content.".into()
++                    ));
++                    return;
++                }
++            }
++        }
++        let policy = if let Some(bytes) = confirmed.as_deref() {
++            Publish::Replace(bytes)
++        } else if new_path || converting {
++            Publish::New
++        } else if let Some(bytes) = self.saved_bytes.as_deref() {
++            Publish::Replace(bytes)
+         } else {
+-            slowcore::storage::replace_document(&path, content.as_bytes())
+-        };
+-        match result {
+-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && !confirmed => {
+-                self.choice = Some(Choice::Replace(path, mode));
++            self.choice = Some(Choice::Error("Missing saved revision. Use Save As.".into()));
++            return;
++        };
++        match publish(&path, content.as_bytes(), policy) {
++            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && confirmed.is_none() => {
++                self.choice = Some(match read_regular(&path) {
++                    Ok(bytes) => Choice::Replace(path, (mode, bytes)),
++                    Err(e) => Choice::Error(format!("Cannot verify {}. {e}", path.display())),
++                });
+             }
+             Err(e) => {
+                 self.choice = Some(Choice::Error(format!(
+@@ -240,19 +301,16 @@
+                 )))
+             }
+             Ok(()) => {
++                self.saved_bytes = Some(content.as_bytes().to_vec());
+                 if converting {
+                     // Switch format only after publication. Keep the text the user just saved.
+-                    self.doc = Document::from_text(if mode == ViewMode::PlainText {
+-                        content
+-                    } else {
+-                        self.doc.text.clone()
+-                    });
++                    if mode == ViewMode::PlainText {
++                        self.doc = Document::from_text(content);
++                    }
+                     self.view_mode = mode;
+                     self.reset_editor();
+                 }
+-                self.clear_draft();
+                 self.recovered = false;
+-                self.modified = false;
+                 if new_path {
+                     self.file_title = path
+                         .file_name()
+@@ -263,15 +321,20 @@
+                     self.recent_files.add(path);
+                     self.save_recent_files();
+                 }
++                self.modified = !self.clear_draft();
+             }
+         }
+     }
+ 
+     pub(super) fn suggest_filename(&self) -> String {
+-        let path = Path::new(&self.file_title);
++        let path = Path::new(
++            Path::new(&self.file_title)
++                .file_name()
++                .unwrap_or_else(|| std::ffi::OsStr::new("untitled")),
++        );
+         match (self.view_mode, extension(path).as_str()) {
+             (ViewMode::RichText, "html" | "htm") | (ViewMode::PlainText, "txt" | "md") => {
+-                self.file_title.clone()
++                path.to_string_lossy().into_owned()
+             }
+             _ => path
+                 .with_extension(self.view_mode.extension())
+@@ -352,8 +415,8 @@
+                 },
+                 true,
+             ),
+-            Choice::Convert(path, mode) => self.write_document(path, mode, false),
+-            Choice::Replace(path, mode) => self.write_document(path, mode, true),
++            Choice::Convert(path, mode) => self.write_document(path, mode, None),
++            Choice::Replace(path, (mode, bytes)) => self.write_document(path, mode, Some(bytes)),
+             Choice::Recover(items) => {
+                 if let Some((path, _)) = items.get(index) {
+                     self.resume(path);
+@@ -543,7 +606,8 @@
+         std::process::exit(17);
+     }
+     let dir = std::env::temp_dir().join(format!("write-abrupt-{}", std::process::id()));
+-    fs::create_dir(&dir).unwrap();
++    use std::os::unix::fs::DirBuilderExt;
++    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+     let status = Command::new(std::env::current_exe().unwrap())
+         .args([
+             "--exact",
+--- /dev/null
++++ b/slowwrite/src/span_history.rs
+@@ -0,0 +1,110 @@
++//! TextEdit stores text and cursor positions, but not formatting. Follow its
++//! actual undo targets (including grouped typing) without storing another
++//! copy of every full document. Only a history command may restore spans.
++use crate::document::{Document, FormatSpan};
++use std::hash::{DefaultHasher, Hash, Hasher};
++
++struct Entry {
++    key: (usize, u64),
++    spans: Vec<FormatSpan>,
++}
++
++impl Entry {
++    fn key(text: &str) -> (usize, u64) {
++        let mut hash = DefaultHasher::new();
++        text.hash(&mut hash);
++        (text.len(), hash.finish())
++    }
++    fn new(text: &str, spans: &[FormatSpan]) -> Self {
++        Self {
++            key: Self::key(text),
++            spans: spans.to_vec(),
++        }
++    }
++}
++
++#[derive(Default)]
++pub(super) struct History {
++    past: Vec<Entry>,
++    future: Vec<Entry>,
++}
++
++impl History {
++    pub fn before_edit(&mut self, text: &str, spans: &[FormatSpan]) {
++        self.future.clear();
++        if spans.is_empty() && self.past.is_empty() {
++            return;
++        }
++        self.past.push(Entry::new(text, spans));
++        // Bound the additional history, including very heavily styled pages.
++        let mut count = 0;
++        let keep = self
++            .past
++            .iter()
++            .rev()
++            .take(512)
++            .take_while(|e| {
++                count += e.spans.len();
++                count <= 65536
++            })
++            .count()
++            .max(1);
++        self.past.drain(..self.past.len() - keep);
++    }
++
++    pub fn restore(&mut self, old: &str, doc: &mut Document, redo: bool) -> bool {
++        let (from, to) = if redo {
++            (&mut self.future, &mut self.past)
++        } else {
++            (&mut self.past, &mut self.future)
++        };
++        let target = Entry::key(&doc.text);
++        let Some(index) = from.iter().rposition(|e| e.key == target) else {
++            return false;
++        };
++        if !from[index]
++            .spans
++            .iter()
++            .all(|s| doc.text.get(s.start..s.end).is_some())
++        {
++            return false;
++        }
++        to.push(Entry::new(old, &doc.spans));
++        doc.spans = from.swap_remove(index).spans;
++        from.truncate(index);
++        true
++    }
++}
++
++// TextEdit cannot distinguish two states with identical text. Keep the
++// most recent selection-only operations until the next text mutation.
++#[derive(Default)]
++pub(super) struct InlineHistory {
++    undo: Vec<Vec<FormatSpan>>,
++    redo: Vec<Vec<FormatSpan>>,
++}
++
++impl InlineHistory {
++    pub fn record(&mut self, doc: &Document) {
++        self.redo.clear();
++        self.undo.push(doc.spans.clone());
++        while self.undo.len() > 1
++            && (self.undo.len() > 128 || self.undo.iter().map(Vec::len).sum::<usize>() > 65536)
++        {
++            self.undo.remove(0);
++        }
++    }
++
++    pub fn restore(&mut self, doc: &mut Document, redo: bool) -> bool {
++        let (from, to) = if redo {
++            (&mut self.redo, &mut self.undo)
++        } else {
++            (&mut self.undo, &mut self.redo)
++        };
++        let Some(spans) = from.pop() else {
++            return false;
++        };
++        to.push(std::mem::replace(&mut doc.spans, spans));
++        true
++    }
++}
